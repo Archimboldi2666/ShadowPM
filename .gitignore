@@ -1,0 +1,83 @@
+# ============================================================
+# Shadow PM — Public 仓库防泄漏 .gitignore 基线
+# 严禁将真实客户名、项目 SOW、宿主语料、脱敏映射表、密钥或日志推入远端
+# ============================================================
+
+# 1. 环境变量与密钥凭证（仅放行 .env.example）
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.crt
+*secret*
+*credential*
+!tests/fixtures/*secret*
+
+# 2. 私有知识库与宿主真实聊天语料（SSOT 私密区绝对隔离）
+kb/private/*
+!kb/private/.gitkeep
+prompts/style_samples.md
+prompts/*.private.md
+prompts/*.local.md
+
+# 3. 本地脱敏映射字典（含真实客户名/项目代号，严禁入仓）
+*redaction_map*
+*redaction_rules*
+!*redaction_map*.example*
+!*redaction_rules*.example*
+!tests/fixtures/sample_redaction_map.json
+config/private/
+config/*.local.*
+
+# 4. 运行日志、状态库、并发锁、抓包与验收报告
+logs/
+state/
+tmp/
+.shadowpm/
+*.log
+*.log.*
+*.sqlite
+*.sqlite3
+*.db
+*.db-wal
+*.db-shm
+captures/
+*.pcap
+*.pcapng
+*.har
+tests/reports/
+tests/private/
+
+# 5. 高危原始业务与硬件文件（防止误将真实 BOM / 合同 / 录音 / 固件推入仓库）
+*.xlsx
+*.xls
+*.docx
+*.doc
+*.pptx
+*.pdf
+*.csv
+!tests/fixtures/**/*.csv
+*.wav
+*.mp3
+*.m4a
+*.aac
+*.bin
+*.elf
+*.hex
+
+# 6. Python / macOS / IDE 环境杂项
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.coverage
+.DS_Store
+.AppleDouble
+._*
+.idea/
+.vscode/
