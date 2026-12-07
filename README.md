@@ -29,7 +29,7 @@
 
 - [AGENTS.md](./AGENTS.md) — 全局架构契约、风控红线、人机边界与 Coding Agent 规范
 - [docs/01-prd.md](./docs/01-prd.md) — 产品需求文档（PRD v1.0）：痛点分析、目标场景、功能需求、5 字段 JSON 契约与验收标准
-- [docs/02-dev-plan.md](./docs/02-dev-plan.md) — 10x 极简研发规划与工程实施方案（4.5 人天全三阶段排期、~900 行零依赖架构与发布门禁 DoD）
+- [docs/02-dev-plan.md](./docs/02-dev-plan.md) — 2.0 人天（16 小时）极致极简研发规划（3 脚本 ≤410 行零依赖架构、全三阶段 WBS 与发布门禁 DoD）
 
 ---
 

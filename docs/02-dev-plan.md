@@ -1,173 +1,119 @@
-# Shadow PM 研发规划与工程实施方案（10x 极简实战版）
+# Shadow PM 研发规划与工程实施方案（2.0 人天极致极简版）
 
 | 文档属性 | 内容 |
 | :--- | :--- |
-| **文档版本** | v2.0（10x Lean Baseline，由 v1.0 50.0 人天压缩至 **4.5 人天**，工时缩减 **91% / 11.1x**） |
+| **文档版本** | v3.0（Ultimate Lean Baseline：从 v2.0 4.5 人天再砍 **55.6%** → **2.0 人天 / 16 小时**，较 v1.0 50.0 人天压缩 **25x / -96%**） |
 | **制定角色** | Tech Lead |
 | **基线依据** | [AGENTS.md](../AGENTS.md) · [docs/01-prd.md](./01-prd.md) |
-| **交付模式** | **1 名宿主/工程师 + AI Coding Agent 规格驱动并行交付**（替代传统 5 人协作） |
-| **绝不妥协红线** | Python 3.9+ 纯标准库零 pip 依赖 · 微信绝对零外挂 · Public 仓库零泄密 · 5 字段 JSON 契约 · `RED` 级 100% 物理锁且 0 具体交期承诺 · V1.0 15 条验收全部达标 |
+| **代码体量上限** | **仅 3 个脚本 ≤ 410 行纯 Python 3.9+ 标准库**（严格 1:1 对齐 `AGENTS.md §2`，零多余抽象） |
+| **绝不妥协红线** | 零 pip 依赖 · 微信绝对零外挂 · Public 仓库零泄密 · 5 字段 JSON 契约 · `RED` 100% 物理锁且 0 具体交期承诺 · 15 条验收全部达标 |
 
 ---
 
-## 1. 为什么能砍掉 10 倍工时？（第一性原理瘦身账本）
+## 1. 如何再砍掉 50%+？（把所有功能压回同一个本质管道）
 
-v1.0 方案（50.0 人天）犯了典型的**“用企业级中台架构去写个人效率外骨骼”**的过度设计错误：拆了 16 个 `scripts/lib/` 子模块、自研 SQLite WAL 队列、自研 5 层 AST 扫描器、自研多平台 Git/IMAP 轮询器、自研 4 级蓄水池排版器，违背了 [AGENTS.md](../AGENTS.md) §1「零求人优先、轻量化、情绪防弹衣优先于重资产基建」的初衷。
+v2.0（4.5 人天 / ~900 行）虽然已经去掉了中台重基建，但仍残留着 **“按功能写独立系统”** 的思维惯性（独立 `common.py`、独立 `queue.jsonl` 折叠队列、独立 `triage` 模块、手写 JSON 图谱 BFS、独立 `pre-commit` 脚本、4 个测试文件）。
 
-通过 **“架构暴力做减法（砍 75% 伪基建）× AI-Native 研发范式（再提速 3x）”** 两个乘法杠杆，将总开发工时从 **50.0 人天压缩至 4.5 人天（11.1x）**，同时 **100% 守住 PRD 所有核心功能与安全红线**：
+回归物理本质：**Shadow PM 三个阶段的全部能力，本质上都是同一条管道**——`[读本地文本] → [双通道脱敏] → [拼 Prompt + KB 调 LLM] → [确定性安全校验] → [还原输出]`。砍掉最后一层非必要自研轮子，总工时压至 **2.0 人天（16 小时）**：
 
-| 维度 | v1.0 重型方案 | v2.0 10x 极简方案 | 工时变化 |
-| :--- | :--- | :--- | :---: |
-| **Phase 1（V1.0 MVP）** | 18.0 人天（16+ 模块文件） | **1.8 人天**（`common.py` + `mouthpiece.py`） | **10.0x ↓** |
-| **Phase 2（V1.5 被动汇总）** | 11.5 人天（SQLite + 独立调度器 + 安装器） | **1.2 人天**（`digest_push.py` + `queue.jsonl` + `crontab`） | **9.6x ↓** |
-| **Phase 3（V2.0 跨栈引擎）** | 15.0 人天（独立 `bug_triage.py` + 4 套外部采集器） | **1.5 人天**（`mouthpiece --mode triage` + 极简 `change_radar.py`） | **10.0x ↓** |
-| **跨组联调与沟通开销** | 5.5 人天（5 人接口对齐/评审） | **0 人天**（1 人 + Coding Agent 端到端闭环） | **消除** |
-| **总计** | **50.0 人天（~5,000+ 行 / 30+ 文件）** | **4.5 人天（~900 行 / 4 核心脚本 + 4 Prompt + 3 测试）** | **11.1x ↓** |
+| 版本演进 | 总工时 | 生产脚本数 & 代码行 | 较上一版缩减 | 较 v1.0 缩减 |
+| :--- | :---: | :--- | :---: | :---: |
+| v1.0（传统 5 人重型架构） | 50.0 人天 | 22+ 文件 / ~5,000+ 行 | — | — |
+| v2.0（10x 瘦身版） | 4.5 人天 | 4 脚本 + 6 Prompt / ~900 行 | **-91.0% (11.1x)** | -91.0% |
+| **v3.0（极致极简版）** | **2.0 人天（16h）** | **3 脚本 + 3 Prompt / ≤410 行** | **-55.6% (2.25x)** | **-96.0% (25.0x)** |
 
-### 1.1 精准“砍什么 vs. 留什么”清单
+### 1.1 第二轮再砍 55% 的 6 把精准手术刀
 
-| 被砍掉的过度设计（省下 ~45 人天） | 极简替代方案（成本低 10 倍） | 守住的红线（绝不打折） |
+| 砍掉的残留成本（省下 2.5 人天） | 极致替代方案（接近 0 边际成本） | 守住的 PRD / AGENTS 红线 |
 | :--- | :--- | :--- |
-| 16 个碎片化 `scripts/lib/*.py` | 合并为 **1 个 `scripts/common.py`（~180 行）** + 3 个主脚本 | 100% Python 3 标准库零 pip 依赖、清晰纯函数可测 |
-| 自研 4 级 Water-Filling SSOT 排序裁剪器 | 按文件名字典序（`01-sow.md` / `02-status.md` / `03-risks.md`）拼接并截断 8,000 字（15 行） | SOW 永远优先挂载、零超窗、无文件时安全降级 |
-| 自研 `state_store.py`（SQLite WAL + Schema 迁移） | 单文件 `state/queue.jsonl` + `fcntl` 锁（30 行；个人每天仅几十条事件） | 10:00/17:00 折叠、`(date, slot)` 幂等防重、休眠宽限 |
-| 自研 400 行 `setup_macos.py` + `launchd` 生成器 | `mouthpiece.py --check`（30 行自检）+ 3 行 `crontab` / 1 份 `.plist` 样例 + 1 页安装说明 | 10 分钟零 IT 审批开箱、检测代理/UTF-8/通知权限 |
-| 独立 `bug_triage.py` + 5MB 日志解析引擎 | **复用 `mouthpiece.py --mode triage`** + `prompts/triage_prompt.md` + 25 行正则窗口切片与四要素门禁 | 无日志/无复现 100% 退回、预归因置信度区间 + 10 分钟三方议程卡 |
-| 独立 SLA 看门狗系统 | **直接并入 `digest_push.py`**（读 `kb/private/actions.md` 超期项，附在个人飞书卡尾部） | 架构级绝无大群公开催办通道，只给 PM 推温和私聊草稿 |
-| 自研 IMAP / GitHub / GitLab / Gitee 4 套采集器 | `change_radar.py` 统一吃 **stdin / `kb/private/changes/` 目录**（外部通过 `gh pr diff` 或管道喂入）+ 15 行 JSON 图谱 BFS | 准确算 2–4 人下游爆炸半径，严格 `<= 150` 字确认卡 |
-| 自研 500 行 5 层 AST 扫描器 + 压测框架 | **40 行 `.githooks/pre-commit`** + 15 行 GitHub CI + `tests/test_core.py` + `tests/eval_v1.py` | 拦禁区路径/密钥/本地私密词典/微信外挂词；15 条验收与 P90 ≤ 4s 自动跑通 |
+| **删掉 `scripts/common.py`** | `mouthpiece.py`（≤220 行）本身既是入口又导出 5 个纯函数；`digest_push.py` 与 `change_radar.py` 直接 `from mouthpiece import ...` | 严格 1:1 匹配 `AGENTS.md §2` 三脚本目录，零额外文件 |
+| **删掉 `triage` 代码与独立 `triage_prompt.md`** | Bug 无日志退回门禁 + 预归因区间 + 10 分钟三方议程卡直接写进 `prompts/system_prompt.md` + `kb/public/icd_template.md`（**0 行新 Python 代码**） | 残缺 Bug 100% 礼貌退回，带日志自动给置信度区间与 10 分钟议程卡 |
+| **删掉 `state/queue.jsonl` 折叠状态机 & `fcntl` / CAS / `afplay` / 自研代理探测器** | ① 仅在拿到合法草稿后最后一步才调用 `pbcopy`（失败天然 0 覆写）；<br>② Python `urllib.request` 原生自动读 `HTTP(S)_PROXY` 与 macOS 系统代理（只需 5 行 `socks5` 友好报错）；<br>③ 下班熔断（`21:00–08:30`）：非核弹摘要直接追加 `logs/morning_inbox.md`，次晨 `08:52` 早报一键带出并清空，命中核弹立即穿透飞书（**10 行代码消灭整套队列状态机**） | 失败绝不毁剪贴板、`RED`/`ERROR` `osascript` 自带系统告警音、下班 100% 静音且核弹 100% 穿透 |
+| **删掉 JSON 依赖图谱解析 & 手写 BFS 算法** | 整机核心模块仅 8–12 个，直接维护 1 份 15 行 Markdown 表 `kb/private/module_deps.md`，交给 LLM 算下游模块与 2–4 位 Owner；Python 只留 5 行 `len(card) <= 150` 硬门禁（超长自动压缩重试 1 次） | 爆炸半径准确锁定 2–4 人，确认卡 100% `<= 150` 字 |
+| **删掉 3 份零散 Prompt 文件** | `digest_push.py`（三视角+核弹判定）与 `change_radar.py`（确认卡）的 15 行短提示词直接内嵌各自文件顶部常量，只保留 `AGENTS.md` 约定的 3 份 `prompts/*.md` | 零模板拼接 Bug，单文件可读懂全逻辑 |
+| **删掉自研 `.githooks/` 脚本 + 4 个拆散测试文件** | 安全防泄漏 = 已就位强 `.gitignore` + GitHub 原生免费 Secret Scanning + 合规断言内嵌测试；测试合并为 **1 个 `tests/test_all.py`** + **1 个 `tests/eval_v1.py`** | 100% 覆盖故障注入、代理、脱敏往返、RED 锁、零外挂、零依赖、下班核弹与 150 字门禁 |
 
 ---
 
-## 2. 极简仓库目录蓝图（100% 对齐 AGENTS.md §2）
-
-全仓核心代码严格控制在 **~900 行纯 Python 3.9+ 标准库**，一眼看懂、一小时可读完、零维护包袱：
+## 2. 极致极简目录结构（与 AGENTS.md §2 严丝合缝）
 
 ```text
 ShadowPM/
 ├── AGENTS.md                           # [既有] 全局架构契约与红线
-├── README.md                           # [既有] 仓库主页与 10 分钟上手入口
-├── .gitignore                          # [既有] Public 仓库强隔离基线
-├── .env.example                        # 极简环境变量模板（15 行）
-├── .githooks/pre-commit                # 40 行零依赖防泄漏钩子（禁区路径/密钥/私密词典/微信禁词）
-├── .github/workflows/ci.yml            # 15 行 CI：防泄漏检查 + unittest 全量回归
+├── README.md                           # [既有] 主页与 5 分钟上手说明
+├── .gitignore                          # [既有] Public 仓库强防泄漏基线
+├── .env.example                        # 10 行环境变量模板
+├── .github/workflows/ci.yml            # 10 行 CI：跑 python3 -m unittest tests/test_all.py
 ├── docs/
 │   ├── 01-prd.md                       # [既有] PRD v1.0
-│   └── 02-dev-plan.md                  # [本文档] 10x 极简研发规划
+│   └── 02-dev-plan.md                  # [本文档] 2.0 人天极致极简研发规划
 ├── kb/
 │   ├── public/
-│   │   ├── redaction_map.example.json  # 前置脱敏映射表样例
-│   │   ├── icd_template.md             # [Phase 3] 通用 ICD 与模块依赖图谱模板
-│   │   └── module_deps.example.json    # [Phase 3] 极简有向依赖图谱 {"mod": ["downstream"]}
-│   └── private/                        # [Git 忽略] 01-sow.md / 02-status.md / 03-risks.md / redaction_map.json
+│   │   ├── redaction_map.example.json  # 脱敏映射表模板
+│   │   ├── icd_template.md             # [Phase 3] 通用 ICD 与故障库模板
+│   │   └── module_deps.example.md      # [Phase 3] 15 行模块依赖关系表模板
+│   └── private/                        # [Git 忽略] 01-sow.md / 02-status.md / actions.md / redaction_map.json
 ├── prompts/
-│   ├── system_prompt.md                # [Phase 1] 主控规则（语义防火墙 + 角色路由 + 5 字段 JSON 契约）
-│   ├── translation_map.md              # [Phase 1] 内部黑话 -> 外交辞令编译表
-│   ├── style_samples.example.md        # [Phase 1] 公共脱敏语料样例（本地 style_samples.md 存在即覆盖）
-│   ├── digest_prompt.md                # [Phase 2] 老板/客户/内部三视角汇总 + 三条核弹白名单判定
-│   ├── triage_prompt.md                # [Phase 3] Bug 预归因区间 + 10 分钟三方直连议程卡
-│   └── change_radar_prompt.md          # [Phase 3] ≤150 字《变更影响确认卡》
-├── scripts/
-│   ├── common.py                       # ~180 行共享底座：.env/代理urllib/KB读取/双通道脱敏/JSON解析/通知/飞书Webhook
-│   ├── mouthpiece.py                   # ~160 行：Phase 1 剪贴板一键嘴替（Phase 3 扩展 --mode triage）
-│   ├── digest_push.py                  # ~180 行：Phase 2 三视角汇总 + 10:00/17:00 折叠 + 下班熔断（Phase 3 内嵌温和 SLA）
-│   └── change_radar.py                 # ~150 行：Phase 3 变更输入解析 + BFS 爆炸半径 + ≤150 字确认卡
+│   ├── system_prompt.md                # 主控提示词（语义防火墙 + 5 字段契约 + 黑名单 + Bug 门禁/预归因）
+│   ├── translation_map.md              # 外交辞令编译表
+│   └── style_samples.example.md        # 公开语料模板（本地 style_samples.md 存在即覆盖）
+├── scripts/                            # 全部生产代码合计 ≤ 410 行纯 Python 3 标准库
+│   ├── mouthpiece.py                   # ≤220 行：Phase 1 一键嘴替 + 导出公共原语（Phase 3 零代码复用定界）
+│   ├── digest_push.py                  # ≤110 行：Phase 2 三视角汇总 + 飞书 + 下班熔断（含 Phase 3 温和私聊 SLA）
+│   └── change_radar.py                 # ≤80 行：Phase 3 变更输入 + Markdown 依赖表 + ≤150 字确认卡
 ├── workflows/
 │   └── macos/
-│       ├── SETUP.md                    # 1 页纸 10 分钟上手（Shortcuts 3 行脚本 + Option+R/⌃⌥R + crontab）
-│       └── crontab.example             # 08:52 / 17:45 / 10:00 / 17:00 定时模板
+│       └── SETUP.md                    # 1 页纸：Shortcuts 3 行脚本 (Option+R / ⌃⌥R) + 3 行 crontab
 └── tests/
     ├── fixtures/
     │   ├── benchmark_15.json           # 15 条脱敏验收样本（5 GREEN / 5 YELLOW / 5 RED）
-    │   └── sample_kb/                  # 虚构“华岳工业 / 苍穹-M1”脱敏知识库与脱敏映射表
-    ├── test_core.py                    # Phase 1 离线单测（Mock LLM/Proxy、故障不毁剪贴板、双通道脱敏、RED 锁不变量、零外挂审计）
-    ├── eval_v1.py                      # Phase 1 实测验收器（15 条跑分 + 去 AI 味 Linter + P90 ≤ 4s 统计）
-    ├── test_phase2.py                  # Phase 2 单测（三视角防泄密、空变更防幻觉、20 条下班熔断+核弹回放）
-    └── test_phase3.py                  # Phase 3 单测（无日志门禁、预归因、零大群催办、≤150 字确认卡硬校验）
+    │   └── sample_kb/                  # 虚构“华岳工业 / 苍穹-M1”知识库与脱敏测试表
+    ├── test_all.py                     # 统一离线单测（覆盖 Phase 1–3 全部契约、安全、代理、合规不变量）
+    └── eval_v1.py                      # 60 行：15 条实测打分 + 去 AI 味黑名单检测 + P90 ≤ 4s 测速
 ```
 
 ---
 
-## 3. 核心架构契约（轻量但零妥协）
+## 3. 三脚本职责与代码预算（总计 ≤ 410 行）
 
-### 3.1 `scripts/common.py`（~180 行，7 个核心纯函数）
-1. **`load_env()`**：20 行解析 `.env`，优先级 `os.environ > .env > macOS scutil --proxy`；不覆盖终端已有代理；检测 `ALL_PROXY=socks5*` 时若已有 `HTTP(S)_PROXY` 则安全剥离，否则明确报错指引。
-2. **`load_kb(max_chars=8000)`**：按文件名升序扫描 `kb/private/*.md`（约定 `01-sow.md` 置顶）拼接并截断至 `max_chars`；空目录安全降级不编造。
-3. **`Redactor`**：加载 `kb/private/redaction_map.json`（开启但损坏时 **Fail-Closed 直接中止**），按别名长度降序编译单遍正则 + 动态正则（API Key / IP / 手机号）；**同一实例统一脱敏 KB + 语料 + 原文**；`json.loads()` 后再按字段还原 `reversible=true` 项，并检测残留 `[UPPER_TAG]` 穿帮占位符。
-4. **`call_llm(messages)`**：纯标准库 `urllib.request`（自动走代理 + `gzip` + `timeout=10s` + 瞬态 5xx/429 最多重试 1 次）。
-5. **`parse_json(raw)`**：剥离 `<think>` 与 Markdown 围栏 → 提取最外层 `{...}` → `json.loads()` → 校验 5 字段契约（`sender_role`, `risk_level`, `tldr_facts`, `trap_alert`, `reply_draft`）。坏 JSON / 空草稿直接抛错保剪贴板；非法 `risk_level` 按 Fail-Safe 升 `RED`。
-6. **`enforce_guardrails(result, raw_input)`**：
-   - 原文命中法务违约/解约/更改合同/BOM 越界/产线停工/起火冒烟/骨干停项词 → 单向强制升 `RED`；
-   - `RED` 幂等置顶 `【红灯高危-请人工审阅后再删掉本行】\n`；若命中具体交付日期或兜底承诺正则，自动置顶安全缓兵模板并将拦截原稿置于 `---` 下方；
-   - 扫描去 AI 味黑名单与对外内部黑话词根（命中则标注 `trap_alert` 或按开关剥离孤立寒暄套话）。
-7. **`notify_macos()` & `send_feishu()`**：参数化 `osascript`（`on run argv` 防注入）+ `RED/ERROR` 非阻塞 `afplay` 双保险告警音；飞书 Webhook 支持官方 HMAC-SHA256 秒级加签（`key = f"{ts}\n{secret}"`, `msg = b""`）与 3 次退避重试。
-
-### 3.2 `scripts/mouthpiece.py` 剪贴板零损毁事务
-```text
-fcntl 非阻塞锁 → UTF-8 pbpaste + SHA-256 → 拼装静态前缀(吃满 Prefix Cache) + 双通道脱敏
-→ urllib 调 LLM (P90 ≤ 4s) → parse_json + enforce_guardrails → 按字段还原
-→ 二次 pbpaste SHA-256 比对一致后 pbcopy（冲突写 logs/last_draft.txt）→ 弹窗通知
-```
-- **铁律**：任何前置异常绝不调用 `pbcopy`，必弹 `Basso` 告警音通知具体原因。
-- **CLI 模式**：默认剪贴板模式；`--stdin` / `--dry-run` 供测试与压测；`--check` 30 行自检环境/代理/API/通知；Phase 3 新增 `--mode triage` 复用全链路做 Bug 门禁与预归因。
-
-### 3.3 `scripts/digest_push.py` 异步控制面（Phase 2 + Phase 3 SLA）
-- **三视角编译**：扫描 `kb/private/` 近 24h 变更，输出老板版（强制 ≤5 行）、客户版（外交编译 0 黑话）、内部盯办版（Phase 3 附带 `actions.md` 超期项的**私聊温和提醒草稿**，代码级无大群 Webhook）。
-- **轻量折叠与下班熔断**：`state/queue.jsonl` 记录待折叠事件与 `(biz_date, slot)` 幂等键（含 120 分钟休眠补发宽限）；`21:00–08:30` 默认静音落盘次晨 08:52 释放，仅命中**三条核弹白名单**（内置“冒烟测试/smoke test”负样本排除 + LLM ≥0.85 原文证据校验 + 宕机硬正则直通）才穿透告警。
-
-### 3.4 `scripts/change_radar.py` 极简变更雷达（Phase 3）
-- 统一消费 `stdin` 或 `kb/private/changes/` 新增变更描述（ECN Markdown / `gh pr diff` / 算法基线 JSON Diff）→ 读取 `kb/private/module_deps.json` 做 2 跳 BFS 锁定受影响 2–4 位 Owner → LLM 编译并强校验 `len(card) <= 150`（超长自动压缩重试 1 次）→ 推送 PM 个人飞书单人群审核转发。
+1. **`scripts/mouthpiece.py`（≤ 220 行，核心引擎 + 复用底座）**：
+   - `load_env()`（15 行）：解析 `.env` 不覆盖已有 `os.environ`，`ALL_PROXY=socks5*` 时友好报错指引。
+   - `load_kb()`（15 行）：按文件名升序读 `kb/private/*.md` 截断 8,000 字（`01-sow.md` 优先）。
+   - `Redactor`（35 行）：加载 `kb/private/redaction_map.json`（开启损坏即 **Fail-Closed 中止**），按词长降序单遍正则 + 密钥/IP/手机正则，**同一实例同时脱敏 KB + 语料 + 原文**；JSON 解析后再按字段还原 `reversible=true` 项并检查残留占位符穿帮。
+   - `call_llm()` & `parse_json()`（50 行）：原生代理 `urllib.request`（`timeout=10s`，瞬态 5xx/429 重试 1 次）；剥离 `<think>` 与围栏提取 `{...}`；坏 JSON / 空草稿抛错保剪贴板；非法 `risk_level` 升 `RED`。
+   - `enforce_guardrails()`（45 行）：法务/物理/停项红线词单向升 `RED`；`RED` 幂等置顶 `【红灯高危-请人工审阅后再删掉本行】\n` + 交期/兜底承诺正则拦截（安全缓兵模板置顶，原稿放 `---` 下方）；去 AI 味黑名单与对外内部黑话复核。
+   - CLI 主流程（60 行）：UTF-8 `pbpaste` → 流水线 → 仅成功时 `pbcopy` → 参数化 `osascript`（`RED` 用 `Sosumi`，错误用 `Basso`）；支持 `--stdin` / `--dry-run` / `--check`。
+2. **`scripts/digest_push.py`（≤ 110 行，复用 `mouthpiece`）**：
+   - 扫描 `kb/private/` 近 24h 变更 + `logs/morning_inbox.md`（昨夜暂存）+ `actions.md`（超期项生成温和私聊草稿，**架构级零大群 Webhook**）。
+   - 调 `mouthpiece.call_llm` 编译老板（强制 ≤5 行）/ 客户（外交编译 0 黑话）/ 内部三视角；`send_feishu()` 支持官方 HMAC-SHA256 秒级加签（`key = f"{ts}\n{secret}"`, `msg = b""`）与退避重试。
+   - `should_interrupt()`（15 行）：`21:00–08:30` 默认写入 `logs/morning_inbox.md` 静音等待次晨 `08:52` 带出；仅三条核弹白名单（内置“冒烟测试/smoke test”负样本排除）允许穿透告警。
+3. **`scripts/change_radar.py`（≤ 80 行，复用 `mouthpiece` + `digest_push`）**：
+   - 读 `stdin` 或 `kb/private/changes/` 新增变更（ECN / `gh pr diff` / 算法基线 Diff）+ `kb/private/module_deps.md` 依赖表 → 调 LLM 生成《变更影响确认卡》→ 强校验 `len(card) <= 150`（超长自动压缩重试 1 次）→ 经 `digest_push` 推送至个人飞书单人群（含 2–4 位需确认人名单，受下班熔断保护）。
 
 ---
 
-## 4. 10x 极简 WBS 排期总表（总计 **4.5 人天**）
+## 4. 2.0 人天（16 小时）WBS 极简排期
 
-> **执行节奏**：**1 人 + Coding Agent**，按阶段闭环，每个阶段结束必须跑通自动化门禁测试再进入下一阶段。
+> **交付节奏**：**1 人 + Coding Agent**；每小时产出直接落代码跑单测，**最快 1 天内用上 V1.0 MVP，2 天走完三阶段全部闭环**。
 
-### Phase 1（V1.0 MVP：高保真数字嘴替 & 语义防火墙）— **1.8 人天**
-
-| 任务 ID | 任务名称与交付物 | 前置 | 工时 | 验收标准 |
-| :--- | :--- | :--- | :---: | :--- |
-| **`L1-01`** | **安全守卫与配置基线**：`.env.example`、40 行 `.githooks/pre-commit`（禁区路径/密钥/私密词典/微信禁词）、15 行 `.github/workflows/ci.yml` | 无 | **0.2 d** | 故意暂存 `.env` 或伪造 `sk-` 密钥 100% 被拦截；CI 绿色通过 |
-| **`L1-02`** | **Prompt 与脱敏模板资产**：`prompts/system_prompt.md`、`translation_map.md`、`style_samples.example.md`、`kb/public/redaction_map.example.json` | 无 | **0.4 d** | 锁定 5 字段 JSON 契约、4 角色语态、≥15 条软硬算外交辞令、完整去 AI 味黑名单与 XML 防注入隔离 |
-| **`L1-03`** | **核心运行时与一键嘴替**：`scripts/common.py`（~180 行）+ `scripts/mouthpiece.py`（~160 行，含 `--stdin/--dry-run/--check`） | `L1-01`, `L1-02` | **0.5 d** | 0 第三方 pip 依赖；代理/SOCKS5/UTF-8/双通道脱敏/CAS 剪贴板/RED 锁与交期拦截全部跑通 |
-| **`L1-04`** | **macOS 快捷键 10 分钟上手**：`workflows/macos/SETUP.md`（Shortcuts 3 行脚本、`Option+R` / `⌃⌥R`、通知权限、代理排错） | `L1-03` | **0.2 d** | 零 IT 审批 10 分钟内实机跑通 `Cmd+C -> Hotkey -> Cmd+V` |
-| **`L1-05`** | **离线测试套件 + 15 条 MVP 基准验收**：`tests/fixtures/benchmark_15.json`、`tests/test_core.py`、`tests/eval_v1.py` + 宿主 10 条盲测 | `L1-03`, `L1-04` | **0.5 d** | 全量 `unittest` 全绿；15 条实测 `RED` 100% 且 0 交期承诺、黑名单 0 命中、盲测 ≥80%、开启代理 **P90 ≤ 4s**、请求体 0 真名残留 → 签发 **`v1.0.0`** |
-
-### Phase 2（V1.5：零打扰被动汇总 & 异步熔断）— **1.2 人天**
-
-| 任务 ID | 任务名称与交付物 | 前置 | 工时 | 验收标准 |
-| :--- | :--- | :--- | :---: | :--- |
-| **`L2-01`** | **汇总与核弹判定 Prompt**：`prompts/digest_prompt.md`（老板/客户/内部三视角 + 三条核弹白名单规则） | `L1-05` | **0.2 d** | 老板版 ≤5 行约束、客户版零内部黑话、核弹证据子串输出契约明确 |
-| **`L2-02`** | **定时汇总、飞书 Webhook 与下班熔断**：`scripts/digest_push.py`（~180 行，含 `state/queue.jsonl` 10:00/17:00 折叠、HMAC 加签、`21:00–08:30` 熔断与核弹穿透） | `L2-01` | **0.5 d** | 无变更零编造；休眠补发幂等；“冒烟测试”等负样本 0 误叫醒；核弹真样本 100% 穿透 |
-| **`L2-03`** | **定时调度配置**：`workflows/macos/crontab.example`（`08:52`/`17:45`/`10:00`/`17:00`）与极简 `launchd` 模板 | `L2-02` | **0.2 d** | 实机触发准点送达 PM 个人飞书单人群卡片 |
-| **`L2-04`** | **V1.5 离线回归与熔断回放验收**：`tests/test_phase2.py`（三视角泄密检查、空变更防幻觉、20 条下班熔断+核弹回放） | `L2-02` | **0.3 d** | 下班非核弹拦截 100%、核弹穿透 100%、误叫醒 ≤5% → 签发 **`v1.5.0`** |
-
-### Phase 3（V2.0：跨栈 Bug 定界 & 变更冲击波雷达）— **1.5 人天**
-
-| 任务 ID | 任务名称与交付物 | 前置 | 工时 | 验收标准 |
-| :--- | :--- | :--- | :---: | :--- |
-| **`L3-01`** | **Bug 无日志门禁与跨栈预归因**：扩展 `mouthpiece.py --mode triage` + `prompts/triage_prompt.md` + `kb/public/icd_template.md` | `L2-04` | **0.4 d** | 缺版本号/复现步骤/日志 100% 本地秒退；完整日志输出置信度区间 + 10 分钟三方直连议程卡 |
-| **`L3-02`** | **温和私聊 SLA 看门狗**：在 `digest_push.py` 内嵌 `kb/private/actions.md` 超期扫描，仅向个人通道推温和私聊草稿 | `L2-02` | **0.2 d** | 代码级 0 公开大群催办通道；超期项产出温和私聊草稿与客观看板片段 |
-| **`L3-03`** | **变更冲击波雷达**：`scripts/change_radar.py`（~150 行）+ `prompts/change_radar_prompt.md` + `kb/public/module_deps.example.json` | `L2-04` | **0.6 d** | 支持 ECN/PR Diff/算力基线统一输入；2 跳 BFS 锁定 2–4 人；确认卡 100% `<= 150` 字 |
-| **`L3-04`** | **V2.0 跨栈验收与安全回归**：`tests/test_phase3.py`（10 条残缺门禁、历史故障回测、10 组变更雷达 150 字校验、BOM/日志脱敏测试） | `L3-01`~`L3-03` | **0.3 d** | 残缺退回 100%、零大群点名 100%、确认卡 ≤150 字 100% → 签发 **`v2.0.0`** |
+| 阶段 | 任务 ID | 任务名称与交付物 | 前置 | 精确工时 | 验收标准 |
+| :--- | :--- | :--- | :--- | :---: | :--- |
+| **Phase 1**<br>V1.0 MVP<br>**0.8 d (6.5h)** | **`S1-1`** | **Prompt 与脱敏模板**：`.env.example`、`prompts/system_prompt.md`（含 5 字段契约、角色路由、黑名单、Bug 无日志门禁）、`translation_map.md`、`style_samples.example.md`、`kb/public/redaction_map.example.json` | 无 | **1.5 h** | 覆盖 4 角色语态、≥15 条外交辞令、完整去 AI 味黑名单与 XML 防注入隔离 |
+| | **`S1-2`** | **`scripts/mouthpiece.py`（≤220 行）**：实现全部核心原语与剪贴板快捷键主链路（`--stdin`/`--dry-run`/`--check`） | `S1-1` | **2.5 h** | 0 pip 依赖；代理/双通道脱敏/脏 JSON/RED 锁与交期拦截/错误零污染剪贴板全跑通 |
+| | **`S1-3`** | **1 页安装手册 + 离线测试 + 15 条验收**：`workflows/macos/SETUP.md`、`tests/fixtures/benchmark_15.json`、`tests/test_all.py`、`tests/eval_v1.py` + 10 条宿主盲测 | `S1-2` | **2.5 h** | `unittest` 全绿；15 条实测 `RED` 100%（0 交期承诺）、黑名单 0、盲测 ≥80%、开启代理 **P90 ≤ 4s**、请求体 0 真名残留 → **`v1.0.0`** |
+| **Phase 2**<br>V1.5 汇总熔断<br>**0.6 d (4.5h)** | **`S2-1`** | **`scripts/digest_push.py`（≤110 行）**：三视角编译 + `actions.md` 温和私聊提醒 + 飞书单人群 HMAC Webhook + `21:00–08:30` 下班熔断（`morning_inbox.md` 暂存 + 三条核弹穿透） | `S1-3` | **3.0 h** | 无变更 0 编造；老板 ≤5 行、客户 0 黑话；“冒烟测试” 0 误叫醒；核弹 100% 穿透 |
+| | **`S2-2`** | **3 行 `crontab` + 补充 Phase 2 单测**：更新 `SETUP.md` 定时配置，在 `tests/test_all.py` 增加三视角与 20 条下班核弹回放用例 | `S2-1` | **1.5 h** | 实机准点推送飞书卡片；下班拦截 100%、核弹穿透 100%、误叫醒 ≤5% → **`v1.5.0`** |
+| **Phase 3**<br>V2.0 跨栈雷达<br>**0.6 d (5.0h)** | **`S3-1`** | **Bug 预归因模板扩展（0 行新代码）**：`kb/public/icd_template.md` + 完善 `system_prompt.md` 预归因置信度区间与 10 分钟三方直连议程卡规范 | `S2-2` | **1.5 h** | `mouthpiece.py` 实测残缺客诉 100% 退回，带日志样本输出置信度区间 + 10 分钟议程卡 |
+| | **`S3-2`** | **`scripts/change_radar.py`（≤80 行）**：`kb/public/module_deps.example.md` + 读 `stdin`/`changes/` + ≤150 字确认卡硬门禁 + 复用 `digest_push` 推送 | `S2-2` | **2.0 h** | ECN / `gh pr diff` / 算法基线统一接入，确认卡 100% `<= 150` 字且定位 2–4 人 |
+| | **`S3-3`** | **补充 Phase 3 单测与 CI**：在 `tests/test_all.py` 补全门禁/预归因/零大群催办/150 字校验/BOM 脱敏测试 + `.github/workflows/ci.yml` | `S3-1`, `S3-2` | **1.5 h** | 全仓单测与安全合规检查 CI 全绿 → **`v2.0.0`** |
 
 ---
 
-## 5. 发布门禁（DoD）与不可妥协底线
+## 5. 不可妥协的出口门禁与物理下限说明
 
-尽管工时压缩了 **11.1 倍**，但以下 **4 条硬性出口门禁一分不减**：
-
-1. **安全与零外挂零容忍**：`.gitignore` + `.githooks/pre-commit` + GitHub CI 全绿；严禁引入 `itchat`/`wxpy`/`pyautogui`/`pynput`/`System Events keystroke` 或后台剪贴板轮询；脱敏开启时抓包出站请求体（含 `kb/private/`）**0 真名残留**。
-2. **V1.0 风控与拟真达标**：15 条脱敏样本 `RED` 拦截率 **100% (5/5)**、物理锁注入 **100%**、RED 具体交期承诺 **0 条**；`YELLOW` 召回 **≥ 90%**（0 条漏放 `GREEN`）；去 AI 味黑名单命中 **0 次**；宿主盲测 **≥ 80%**；开启终端代理下端到端 **P90 ≤ 4.0s**。
-3. **V1.5 零打扰底线**：`digest_push.py` 老板版 ≤ 5 行、客户版 0 内部黑话；下班免打扰拦截 **100%**、三条核弹白名单穿透 **100%** 且负样本（如“冒烟测试”）误叫醒 **≤ 5%**。
-4. **V2.0 组织心理学底线**：无日志残缺 Bug 门禁拦截 **100%**；SLA 看门狗 **0 公开大群催办能力**；《变更影响确认卡》**100% ≤ 150 字**且定向收敛至 2–4 人。
-
----
-
-## 6. 立即开工（Day 1 即可用上 V1.0 MVP）
-
-按本计划，**今天就可在 1.8 人天内把 Phase 1（`L1-01` ~ `L1-05`）一次性写完并跑通验收**：
-1. 先落 `L1-01` + `L1-02`（安全钩子 + Prompt 资产）；
-2. 紧接落 `L1-03`（`common.py` + `mouthpiece.py` 共 ~340 行纯标准库代码）；
-3. 马上跑 `L1-05`（离线 Mock 单测 + 15 条验收评估）并配好 Shortcuts 投入日常实战。
+- **全部 4 条安全与质量底线原封不动保留**：
+  1. **零外挂 & 零泄密**：`test_all.py` 每次提交自动扫描 `scripts/` 零第三方 pip 依赖、零微信外挂库/模拟键鼠调用、`.gitignore` 敏感路径防回退；配合 GitHub 原生 Secret Scanning 零代码防密钥外泄。
+  2. **V1.0 验收门禁**：15 条样本 `RED` **100%**（物理锁 100% / 0 具体交期承诺）、`YELLOW` 召回 **≥90%**、黑名单 **0 命中**、宿主盲测 **≥80%**、代理环境 **P90 ≤ 4.0s**、出站请求体 **0 真名残留**。
+  3. **V1.5 验收门禁**：老板版 **≤5 行**、客户版 **0 内部黑话**、下班免打扰拦截 **100%**、三条核弹穿透 **100%** 且负样本误叫醒 **≤5%**。
+  4. **V2.0 验收门禁**：残缺 Bug 门禁退回 **100%**、SLA 看门狗 **0 公开大群催办路径**、变更确认卡 **100% ≤ 150 字**且定向收敛至 2–4 人。
+- **工程物理下限提示**：**2.0 人天（16 小时 / ≤410 行代码）已到达“完整交付 Phase 1–3 且不损任何红线”的最小下限**。若追求当天极限见效，建议优先落地 **Phase 1（0.8 人天 / 6.5 小时）**，当天即可投入日常微信/飞书实战，再按实际体感决定 Phase 2/3 启动节奏。
