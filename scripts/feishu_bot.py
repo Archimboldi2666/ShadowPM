@@ -57,8 +57,11 @@ WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 TOKEN_EXPIRED = (99991663, 99991664, 99991665, 99991668)
 DOC_PERMISSION_CODES = (99991672, 99991679, 1770032, 131006, 1254302)
 DOC_TOKEN = re.compile(r"[A-Za-z0-9_-]{8,64}")
-DOC_SHARE_PARAMS = frozenset(("from", "fromScene", "wiki_space_id", "doc_from", "sheet", "table", "view",
-                              "open_in_browser"))
+DOC_SHARE_PARAMS = frozenset((
+    "from", "fromScene", "wiki_space_id", "doc_from", "sheet", "table", "view", "open_in_browser",
+    "hash", "ccm_open_type", "pre_pathname", "source", "scene", "tab",
+    "from_type", "share_type", "open_type", "doc_type", "block_id", "comment_id",
+))
 SYNC_FILENAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.md")
 RISK_COLOR = {"GREEN": "green", "YELLOW": "orange", "RED": "red"}
 RISK_ICON = {"GREEN": "🟢", "YELLOW": "🟡", "RED": "🔴"}
@@ -1496,7 +1499,7 @@ class FeishuClient:
             cfg.get("FEISHU_ALLOWED_OPEN_IDS", ""))
         self.user_token_owner = next(iter(allowed)) if len(allowed) == 1 else None
         if self.user_token_path is not None:
-            self.get_local_user_token()
+            self.get_local_user_token(allow_expired=True)
 
     def remember_secrets(self, *values):
         with self.lock:
@@ -1733,12 +1736,13 @@ class FeishuClient:
         except ShadowPMError:
             raise FeishuContextError("飞书云文档读取失败，请检查连接及文档权限") from None
 
-    def get_local_user_token(self):
+    def get_local_user_token(self, *, allow_expired=False):
         with self.lock:
             payload = load_user_token_file(self.user_token_path, allow_expired=True)
             token, refresh = payload["access_token"], payload.get("refresh_token")
             self.runtime_secrets.update(value for value in (token, refresh) if isinstance(value, str) and value)
-            require_fresh_user_token(payload)
+            if not allow_expired:
+                require_fresh_user_token(payload)
             return token
 
     def reply_card(self, message_id, title, markdown_body, header_color, *, limit_confirmation=False):

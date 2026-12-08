@@ -2095,8 +2095,13 @@ class FeishuBot(unittest.TestCase):
                 self.assertEqual(bot.load_user_token_file(path, allow_expired=True), valid)
                 with self.assertRaisesRegex(bot.FeishuContextError, "30 秒"):
                     bot.load_user_token_file(path)
+                # Bot startup still succeeds when the 2-hour user token expires, while masking both tokens
+                # and rejecting expired tokens on /sync user-token fallback.
+                expired_bot = bot.FeishuBot(cfg, repo)
+                self.assertTrue({valid["access_token"], valid["refresh_token"]}.issubset(
+                    expired_bot.client.runtime_secrets))
                 with self.assertRaisesRegex(bot.FeishuContextError, "30 秒"):
-                    bot.FeishuBot(cfg, repo)
+                    expired_bot.client.get_local_user_token()
             self.assertEqual(run_phase_cli(bot, ["--check"], repo, cfg)[0], 0)
             handler = bot.FeishuBot(cfg, repo)
             secrets = (valid["access_token"], valid["refresh_token"])
@@ -2399,7 +2404,7 @@ class FeishuBot(unittest.TestCase):
     def test_context_r1_a3_doc_share_links_accept_only_default_ports_and_known_params(self):
         cfg = self.config()
         root = "https://test.feishu.cn"
-        allowed = "from=x&fromScene=y&wiki_space_id=z&doc_from=a&sheet=b&table=c&view=d&open_in_browser=true"
+        allowed = "from=auth_notice&hash=109c85c21ebe7ee6&fromScene=y&wiki_space_id=z&doc_from=a&sheet=b&table=c&view=d&open_in_browser=true"
         self.assertEqual(bot.parse_feishu_doc_url(f"{root}:443/wiki/document123?{allowed}", cfg),
                          ("wiki", "document123"))
         self.assertEqual(bot.parse_feishu_doc_url("http://127.0.0.1:8443/docx/document123", cfg),
