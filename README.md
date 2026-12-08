@@ -14,6 +14,18 @@
 
 ---
 
+## 支持平台
+
+| 平台 | 状态 | 系统原语适配 |
+| :--- | :--- | :--- |
+| **macOS 13+** | 完整支持 | `pbpaste`/`pbcopy`、`osascript` 通知、`launchd`、`flock`、`dir_fd` 受限读写 |
+| **Windows 10/11** | 完整支持 | Win32 剪贴板、WinRT toast + 系统提示音、任务计划程序、`msvcrt` 锁、reparse point 拦截 |
+| **Linux** | 可运行（未做桌面级适配） | 与 macOS 共用 POSIX 后端；无桌面通知与快捷键流程 |
+
+核心逻辑只有一份：LLM 协议、语义防火墙、`GREEN/YELLOW/RED` 风控、脱敏、飞书 WS/REST、知识库编排在两个平台上行为一致，差异仅限上表的系统原语。适配细节与分支策略见 [docs/03-windows-port-plan.md](./docs/03-windows-port-plan.md)。
+
+---
+
 ## 演进路线
 
 | 阶段 | 版本 | 核心能力 | 周期 |

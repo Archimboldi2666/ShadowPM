@@ -1066,7 +1066,7 @@ def sync_document(arg, cfg, repo_root, client, open_id):
     except OSError:
         raise FeishuContextError("知识库写入失败，请检查目录权限及符号链接") from None
     return card_result("🟢 知识库同步完成 (GREEN)",
-                       f"`{mouthpiece.SYNCED_KB / filename}`\n\n{auth_mode} · 已同步 {len(content)} 字符\n\n"
+                       f"`{mouthpiece.SYNCED_KB.as_posix()}/{filename}`\n\n{auth_mode} · 已同步 {len(content)} 字符\n\n"
                        + kb_status(kb_inventory(repo_root, cfg)))
 
 
@@ -2528,7 +2528,11 @@ class FeishuBot:
         workers = ReplyWorkers()
         try:
             if threading.current_thread() is threading.main_thread():
-                for sig in (signal.SIGINT, signal.SIGTERM):
+                signals = [signal.SIGINT, signal.SIGTERM]
+                # Windows 没有 SIGTERM：控制台关闭 / 任务计划程序停止靠 SIGBREAK 收口。
+                if hasattr(signal, "SIGBREAK"):
+                    signals.append(signal.SIGBREAK)
+                for sig in signals:
                     handlers[sig] = signal.signal(sig, self.request_stop)
             while not self.stop_event.is_set():
                 try:
@@ -2601,6 +2605,7 @@ def stdin_event():
 
 
 def main(argv=None, repo_root=ROOT):
+    mouthpiece.configure_stdio()
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="离线检查配置")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import gzip
 import http.client
@@ -18,7 +19,7 @@ import ssl
 import stat
 import subprocess
 import sys
-from time import perf_counter
+from time import perf_counter, sleep
 from urllib import error, parse, request
 import zlib
 import unicodedata
@@ -221,25 +222,15 @@ def mask_bom_costs(text: str) -> str:
 
 
 def read_confined_env(repo_root: Path) -> str:
-    root = repo_root.resolve()
-    dir_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    root = Path(repo_root).absolute()
     try:
-        try:
-            info = os.stat(".env", dir_fd=dir_fd, follow_symlinks=False)
-        except FileNotFoundError:
-            return ""
-        if not stat.S_ISREG(info.st_mode):
-            raise ShadowPMError(".env 必须是普通文件，禁止符号链接")
-        fd = os.open(".env", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
-        with os.fdopen(fd, "rb") as handle:
-            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-                raise ShadowPMError(".env 必须是普通文件，禁止符号链接")
-            data = handle.read(ENV_MAX_BYTES + 1)
-    finally:
-        os.close(dir_fd)
-    if len(data) > ENV_MAX_BYTES or b"\x00" in data:
-        raise ShadowPMError(".env 文件过大或包含无效字节")
-    return data.decode("utf-8")
+        return local_files.read_text(root, root / ".env", limit=ENV_MAX_BYTES, optional=True)
+    except local_files.UnsafePathError:
+        raise ShadowPMError(".env 必须是普通文件，禁止符号链接") from None
+    except UnicodeDecodeError:
+        raise
+    except ValueError:
+        raise ShadowPMError(".env 文件过大或包含无效字节") from None
 
 
 def load_env(repo_root: Path, env_override: dict | None = None) -> dict[str, str]:
@@ -941,16 +932,144 @@ def process(raw_input, cfg, repo_root=ROOT, opener=None, *, session_context="", 
                     "request_ms": (received - prepared) * 1000, "guardrails_ms": (finished - received) * 1000}
 
 
+CF_UNICODETEXT = 13
+GMEM_MOVEABLE = 0x0002
+CLIPBOARD_OPEN_TIMEOUT = 1.0
+CLIPBOARD_OPEN_BACKOFF = 0.02
+WINDOWS_SOUNDS = {"GREEN": "SystemAsterisk", "YELLOW": "SystemExclamation",
+                  "RED": "SystemHand", "ERROR": "SystemHand"}
+WINDOWS_TOAST_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+$template = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02)
+$texts = $template.GetElementsByTagName('text')
+$null = $texts.Item(0).AppendChild($template.CreateTextNode($env:SHADOWPM_TOAST_TITLE))
+$null = $texts.Item(1).AppendChild($template.CreateTextNode($env:SHADOWPM_TOAST_BODY + "`n" + $env:SHADOWPM_TOAST_SUBTITLE))
+$toast = [Windows.UI.Notifications.ToastNotification]::new($template)
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Shadow PM').Show($toast)
+"""
+
+
+def _windows_clipboard_libs():
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.OpenClipboard.restype = wintypes.BOOL
+    user32.CloseClipboard.restype = wintypes.BOOL
+    user32.EmptyClipboard.restype = wintypes.BOOL
+    user32.GetClipboardData.argtypes = [wintypes.UINT]
+    user32.GetClipboardData.restype = wintypes.HANDLE
+    user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+    user32.SetClipboardData.restype = wintypes.HANDLE
+    kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+    kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalLock.restype = wintypes.LPVOID
+    kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalUnlock.restype = wintypes.BOOL
+    kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalFree.restype = wintypes.HGLOBAL
+    return user32, kernel32, ctypes
+
+
+@contextmanager
+def _windows_clipboard(user32):
+    # 剪贴板是全局单例，其它进程短暂占用时 OpenClipboard 会失败，做一次短重试。
+    deadline = perf_counter() + CLIPBOARD_OPEN_TIMEOUT
+    while not user32.OpenClipboard(None):
+        if perf_counter() >= deadline:
+            raise OSError("无法打开 Windows 剪贴板")
+        sleep(CLIPBOARD_OPEN_BACKOFF)
+    try:
+        yield
+    finally:
+        user32.CloseClipboard()
+
+
+def _windows_read_clipboard():
+    user32, kernel32, ctypes = _windows_clipboard_libs()
+    with _windows_clipboard(user32):
+        handle = user32.GetClipboardData(CF_UNICODETEXT)
+        if not handle:
+            raise OSError("Windows 剪贴板中没有文本内容")
+        pointer = kernel32.GlobalLock(handle)
+        if not pointer:
+            raise OSError("无法读取 Windows 剪贴板")
+        try:
+            return ctypes.wstring_at(pointer)
+        finally:
+            kernel32.GlobalUnlock(handle)
+
+
+def _windows_write_clipboard(text):
+    user32, kernel32, ctypes = _windows_clipboard_libs()
+    data = text.encode("utf-16-le") + b"\x00\x00"
+    handle = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+    if not handle:
+        raise OSError("无法分配 Windows 剪贴板内存")
+    pointer = kernel32.GlobalLock(handle)
+    if not pointer:
+        kernel32.GlobalFree(handle)
+        raise OSError("无法写入 Windows 剪贴板")
+    try:
+        ctypes.memmove(pointer, data, len(data))
+    finally:
+        kernel32.GlobalUnlock(handle)
+    with _windows_clipboard(user32):
+        if not user32.EmptyClipboard():
+            kernel32.GlobalFree(handle)
+            raise OSError("无法清空 Windows 剪贴板")
+        if not user32.SetClipboardData(CF_UNICODETEXT, handle):
+            kernel32.GlobalFree(handle)
+            raise OSError("无法写入 Windows 剪贴板")
+        # 成功后句柄归系统所有，不能再 GlobalFree。
+
+
 def read_clipboard():
+    if sys.platform == "win32":
+        return _windows_read_clipboard()
     return subprocess.check_output(["pbpaste"], encoding="utf-8", env={**os.environ, "LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8"})
 
 
 def write_clipboard(text):
+    if sys.platform == "win32":
+        _windows_write_clipboard(text)
+        return
     subprocess.run(["pbcopy"], input=text.encode("utf-8"), check=True,
                    env={**os.environ, "LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8"})
 
 
+def _notify_windows(level, body, subtitle=""):
+    import winsound
+
+    title, badge, _ = NOTIFY_STYLES[level]
+    full_subtitle = f"{badge}｜{subtitle}" if subtitle else badge
+    try:
+        winsound.PlaySound(WINDOWS_SOUNDS[level], winsound.SND_ALIAS | winsound.SND_ASYNC)
+    except RuntimeError:
+        pass
+    env = {**os.environ, "SHADOWPM_TOAST_TITLE": title, "SHADOWPM_TOAST_BODY": body,
+           "SHADOWPM_TOAST_SUBTITLE": full_subtitle}
+    try:
+        subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+             "-Command", WINDOWS_TOAST_SCRIPT],
+            env=env, check=True, capture_output=True, timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        # 提示音已经响过；WinRT toast 在部分企业策略或 Server 版上不可用，视为尽力而为。
+        pass
+
+
 def notify_macos(level, body, subtitle=""):
+    """桌面通知入口：macOS 走 osascript，Windows 走系统提示音 + WinRT toast。"""
+    if sys.platform == "win32":
+        _notify_windows(level, body, subtitle)
+        return
     if sys.platform != "darwin":
         return
     title, badge, sound = NOTIFY_STYLES[level]
@@ -967,6 +1086,20 @@ def notify_macos(level, body, subtitle=""):
                        check=True, capture_output=True)
     except (OSError, subprocess.SubprocessError):
         raise ShadowPMError("Shadow PM 桌面通知发送失败", 5) from None
+
+
+def configure_stdio():
+    """Windows 控制台默认代码页无法打印中文与 emoji，统一改 UTF-8 输出。"""
+    if sys.platform != "win32":
+        return
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            pass
 
 
 def check(repo_root, cfg):
@@ -992,12 +1125,21 @@ def check(repo_root, cfg):
         if missing:
             print("缺少 macOS 工具：" + "、".join(missing), file=sys.stderr)
             return 5
+    elif sys.platform == "win32":
+        try:
+            import winsound  # noqa: F401
+        except ImportError:
+            print("缺少 Windows 系统提示音支持（winsound）", file=sys.stderr)
+            return 5
+        if not shutil.which("powershell.exe"):
+            print("提示：未找到 powershell.exe，RED 告警将只播放系统提示音", file=sys.stderr)
     if not status:
         print("LLM 配置、提示词、知识库与脱敏检查通过")
     return status
 
 
 def main(argv=None, repo_root=ROOT):
+    configure_stdio()
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ("stdin", "dry-run", "check", "benchmark-metrics"):
         parser.add_argument("--" + option, action="store_true")

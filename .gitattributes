@@ -1,0 +1,17 @@
+# 统一换行符：避免 Windows 检出把 LF 变成 CRLF，导致 Python/Shell 脚本与
+# 单测里的逐字节比对（如 .env、知识库写入）出现平台差异。
+* text=auto eol=lf
+
+*.py   text eol=lf
+*.sh   text eol=lf
+*.md   text eol=lf
+*.yml  text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+
+# Windows 原生脚本统一 CRLF：AutoHotkey 与批处理对 CRLF 更稳定。
+*.ps1 text eol=crlf
+*.psm1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ahk text eol=crlf
