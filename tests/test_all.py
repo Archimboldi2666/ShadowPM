@@ -1,9 +1,11 @@
 """Shadow PM Phase 1 regression and repository compliance tests."""
 
 import ast
-from contextlib import redirect_stderr, redirect_stdout
+import base64
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime
 import gzip
+import hashlib
 import http.client
 import importlib.util
 import io
@@ -11,21 +13,23 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import socket
 import ssl
 import stat
+import struct
 import subprocess
 import sys
 import sysconfig
 from tempfile import TemporaryDirectory
-from threading import Event, Thread
-from time import sleep
+from threading import BoundedSemaphore, Event, Thread
+from time import monotonic, sleep
 import unittest
 from unittest.mock import Mock, patch
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 
 from eval_v1 import FIXTURES, ROOT, envelope, fake_config, fixture_repo, local_server, mp, report, run_samples
-from scripts import change_radar as radar, digest_push as digest
+from scripts import change_radar as radar, digest_push as digest, feishu_bot as bot
 
 
 def reply(draft="我先核对下当前接口版本", role="客户", risk="GREEN"):
@@ -1849,6 +1853,1161 @@ class RoundTwoBlockers(unittest.TestCase):
             self.assertEqual(result["confirm_owners"], [])
             send.assert_not_called()
             self.assertEqual([p.name for p in (repo / "state/change_radar").iterdir()], ["scan.lock"])
+
+
+class FeishuBot(unittest.TestCase):
+    APP_ID = "cli_fixture_app_id"
+    APP_SECRET = "fixture_app_secret"
+    TOKEN = "fixture_tenant_token"
+    TICKET = "fixture_ws_ticket"
+
+    def config(self, base="http://127.0.0.1:1", **extra):
+        return {**fake_config(base), "FEISHU_API_BASE": base, "FEISHU_APP_ID": self.APP_ID,
+                "FEISHU_APP_SECRET": self.APP_SECRET, "FEISHU_ALLOWED_OPEN_IDS": " ou_owner, ,ou_owner ",
+                "FEISHU_ALLOWED_CHAT_IDS": "oc_private", **extra}
+
+    @staticmethod
+    def event(text="/help", *, sender="user", open_id="ou_owner", chat_type="p2p",
+              chat_id="oc_private", message_id="om_message", event_id="evt_fixture",
+              message_type="text", kind="im.message.receive_v1"):
+        return {"header": {"event_type": kind, "event_id": event_id},
+                "event": {"sender": {"sender_type": sender, "sender_id": {"open_id": open_id}},
+                          "message": {"chat_type": chat_type, "chat_id": chat_id, "message_id": message_id,
+                                      "message_type": message_type, "content": json.dumps({"text": text})}}}
+
+    @contextmanager
+    def tcp_server(self, handler):
+        errors = []
+        with socket.socket() as server:
+            server.bind(("127.0.0.1", 0))
+            server.listen(1)
+            server.settimeout(5)
+
+            def serve():
+                try:
+                    sock, _ = server.accept()
+                    with sock, sock.makefile("rb") as incoming:
+                        sock.settimeout(5)
+                        handler(sock, incoming)
+                except Exception as exc:
+                    errors.append(exc)
+
+            thread = Thread(target=serve, daemon=True)
+            thread.start()
+            try:
+                yield server.getsockname()[1]
+            finally:
+                thread.join(6)
+                self.assertFalse(thread.is_alive(), "loopback server did not finish")
+                if errors:
+                    raise errors[0]
+
+    @staticmethod
+    def request_headers(incoming):
+        line = incoming.readline().decode().rstrip()
+        headers = {}
+        while True:
+            header = incoming.readline()
+            if header == b"\r\n":
+                return line, headers
+            if not header:
+                raise EOFError("incomplete HTTP request")
+            name, value = header.decode().split(":", 1)
+            headers[name.lower()] = value.strip()
+
+    def upgrade(self, sock, incoming, *, suffix=b"", wrong_accept=False):
+        line, headers = self.request_headers(incoming)
+        self.assertTrue(line.startswith("GET "))
+        self.assertTrue(line.endswith(" HTTP/1.1"))
+        self.assertEqual(headers["sec-websocket-version"], "13")
+        key = headers["sec-websocket-key"]
+        self.assertEqual(len(base64.b64decode(key, validate=True)), 16)
+        accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest())
+        if wrong_accept:
+            accept = b"invalid"
+        sock.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                     b"Connection: keep-alive, Upgrade\r\nSec-WebSocket-Accept: " + accept + b"\r\n\r\n" + suffix)
+        return line, headers
+
+    @staticmethod
+    def ws_wire(opcode, data, final=True):
+        if len(data) < 126:
+            size = bytes([len(data)])
+        elif len(data) < 65536:
+            size = b"\x7e" + struct.pack(">H", len(data))
+        else:
+            size = b"\x7f" + struct.pack(">Q", len(data))
+        return bytes([(128 if final else 0) | opcode]) + size + data
+
+    def read_client_frame(self, incoming):
+        first, second = incoming.read(2)
+        self.assertTrue(first & 128)
+        self.assertTrue(second & 128, "client frame must be masked")
+        length = second & 127
+        if length in (126, 127):
+            length = int.from_bytes(incoming.read(2 if length == 126 else 8), "big")
+        mask = incoming.read(4)
+        data = incoming.read(length)
+        self.assertEqual(len(data), length)
+        return first & 15, bytes(value ^ mask[index % 4] for index, value in enumerate(data))
+
+    def test_protobuf_all_fields_and_unknown_wire_types(self):
+        original = bot.Frame((1 << 64) - 1, 1 << 63, -(1 << 31), -1,
+                             [("type", "event"), ("同名", "第一"), ("同名", "第二")],
+                             "utf-8", "json", b"\x00\xff", "new-log-id")
+        unknown = (b"\x50\x96\x01" + b"\x59" + b"12345678" + b"\x62\x02ab" + b"\x6d1234")
+        self.assertEqual(bot.Frame.decode(unknown + original.encode()), original)
+        self.assertEqual(bot.Frame.decode(b"\x08\x00\x10\x00\x18\xff\xff\xff\xff\x0f\x20\x00").service, -1)
+        self.assertEqual(bot.Frame.decode(bot.Frame(service=(1 << 31) - 1).encode()).service, (1 << 31) - 1)
+        self.assertEqual(bot.Frame(service=-1).encode()[5:15], b"\xff" * 9 + b"\x01")
+        with self.assertRaises(ValueError):
+            bot.Frame(method=1 << 31).encode()
+
+    def test_protobuf_malformed_fields(self):
+        for wire in (b"\x80", b"\x08" + b"\xff" * 10, b"\x2a\x02\x0a\x01", b"\x42\x05abc",
+                     b"\x59abc", b"\x6dabc", b"\x00", b"\x53", b"\x4a\x01\xff"):
+            with self.subTest(wire=wire), self.assertRaises(ValueError):
+                bot.Frame.decode(wire)
+
+    def test_websocket_mask_lengths_fragmentation_and_control_frames(self):
+        data16, data64 = b"a" * 126, b"b" * 65536
+
+        def server(sock, incoming):
+            self.upgrade(sock, incoming, suffix=self.ws_wire(1, "中".encode()[:2], final=False))
+            sock.sendall(self.ws_wire(9, b"keepalive") + self.ws_wire(10, b"unsolicited") +
+                         self.ws_wire(0, "中".encode()[2:]) + self.ws_wire(2, data16) + self.ws_wire(2, data64))
+            self.assertEqual(self.read_client_frame(incoming), (10, b"keepalive"))
+            self.assertEqual(self.read_client_frame(incoming), (2, data16))
+            self.assertEqual(self.read_client_frame(incoming), (2, data64))
+            sock.sendall(self.ws_wire(8, b"\x03\xe8bye"))
+            self.assertEqual(self.read_client_frame(incoming), (8, b"\x03\xe8bye"))
+
+        with self.tcp_server(server) as port:
+            ws = bot.WebSocket.connect(f"ws://127.0.0.1:{port}/ws?service_id=8", self.config())
+            try:
+                self.assertEqual(ws.receive(), (1, "中".encode()))
+                self.assertEqual(ws.receive(), (2, data16))
+                self.assertEqual(ws.receive(), (2, data64))
+                ws.send(2, data16)
+                ws.send(2, data64)
+                self.assertIsNone(ws.receive())
+            finally:
+                ws.close()
+
+    def test_websocket_wrong_accept_and_invalid_frame_lengths(self):
+        def server(sock, incoming):
+            self.upgrade(sock, incoming, wrong_accept=True)
+
+        with self.tcp_server(server) as port, self.assertRaises(bot.WebSocketError) as rejected:
+            bot.WebSocket.connect(f"ws://127.0.0.1:{port}/?ticket={self.TICKET}", self.config())
+        self.assertNotIn(self.TICKET, str(rejected.exception))
+
+        for wire in (b"\x82\x7f" + struct.pack(">Q", bot.MAX_FRAME_BYTES + 1),
+                     b"\x82\x7f" + struct.pack(">Q", 1 << 63), b"\x82\x7e\x00\x7d",
+                     b"\x09\x00", b"\x80\x00", b"\x82\x80"):
+            with self.subTest(wire=wire):
+                def invalid(sock, incoming):
+                    self.upgrade(sock, incoming, suffix=wire)
+
+                with self.tcp_server(invalid) as port:
+                    ws = bot.WebSocket.connect(f"ws://127.0.0.1:{port}", self.config())
+                    try:
+                        with self.assertRaises(bot.WebSocketError):
+                            ws.receive()
+                    finally:
+                        ws.close()
+
+    def test_websocket_connect_proxy_basic_and_tls_sni(self):
+        def server(sock, incoming):
+            line, headers = self.request_headers(incoming)
+            self.assertEqual(line, "CONNECT feishu.example:443 HTTP/1.1")
+            self.assertEqual(headers["proxy-authorization"],
+                             "Basic " + base64.b64encode(b"proxy:user:pass@word").decode())
+            sock.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            line, headers = self.upgrade(sock, incoming)
+            self.assertEqual(line, f"GET /endpoint?ticket={self.TICKET} HTTP/1.1")
+            self.assertNotIn("proxy-authorization", headers)
+
+        # Keep CONNECT and Upgrade on real TCP. Substitute only TLS wrapping to
+        # check SNI and the strict context selection without a local CA.
+        with self.tcp_server(server) as port, patch.object(bot.ssl, "create_default_context") as context:
+            context.return_value.wrap_socket.side_effect = lambda sock, **_: sock
+            cfg = self.config(HTTPS_PROXY=f"http://proxy%3Auser:pass%40word@127.0.0.1:{port}")
+            ws = bot.WebSocket.connect(f"wss://feishu.example/endpoint?ticket={self.TICKET}", cfg)
+            ws.close()
+        context.assert_called_once_with()
+        self.assertEqual(context.return_value.wrap_socket.call_args.kwargs, {"server_hostname": "feishu.example"})
+
+    def test_allowlist_fail_closed_and_check_is_offline(self):
+        with fixture_repo() as repo, patch.object(bot.request.OpenerDirector, "open") as network:
+            for argv in ([], ["--check"], ["--stdin-event"]):
+                status, _, stderr = run_phase_cli(bot, argv, repo, self.config(FEISHU_ALLOWED_OPEN_IDS=" , "))
+                self.assertNotEqual(status, 0)
+                self.assertIn("FEISHU_ALLOWED_OPEN_IDS", stderr)
+            self.assertEqual(run_phase_cli(bot, ["--check", "--discover"], repo,
+                                           self.config(FEISHU_ALLOWED_OPEN_IDS=""))[0], 0)
+            self.assertEqual(run_phase_cli(bot, ["--check"], repo, self.config())[0], 0)
+            for key, placeholder in (("FEISHU_APP_ID", "cli_your_app_id"),
+                                     ("FEISHU_APP_SECRET", "your_app_secret")):
+                for value in ("  ", placeholder.upper()):
+                    status, _, stderr = run_phase_cli(bot, ["--check", "--discover"], repo,
+                                                      self.config(**{key: value}))
+                    self.assertNotEqual(status, 0)
+                    self.assertIn(key, stderr)
+                    self.assertNotIn(placeholder, stderr.lower())
+            network.assert_not_called()
+
+    def test_r1_a1_discover_check_names_its_allowlist_exception(self):
+        with fixture_repo() as repo, patch.object(bot.request.OpenerDirector, "open") as network:
+            discovery = run_phase_cli(bot, ["--check", "--discover"], repo,
+                                      self.config(FEISHU_ALLOWED_OPEN_IDS=""))
+            self.assertEqual(discovery, (0, "飞书发现模式配置检查通过（未校验白名单，仅限 --discover 配对）\n", ""))
+            status, stdout, stderr = run_phase_cli(bot, ["--check"], repo, self.config(FEISHU_ALLOWED_OPEN_IDS=""))
+            self.assertNotEqual(status, 0)
+            self.assertEqual(stdout, "")
+            self.assertIn("FEISHU_ALLOWED_OPEN_IDS", stderr)
+            network.assert_not_called()
+
+    def test_r1_a2_protobuf_presence_wire_types_and_header_budgets(self):
+        fields = [bytes((number << 3, 0)) for number in range(1, 5)]
+        required = b"".join(fields)
+        self.assertEqual(bot.Frame.decode(required), bot.Frame())
+        for index in range(4):
+            with self.subTest(missing=index + 1), self.assertRaisesRegex(ValueError, "Frame 缺少"):
+                bot.Frame.decode(b"".join(fields[:index] + fields[index + 1:]))
+        for number in range(1, 10):
+            wrong = bot.bytes_field(number, b"") if number <= 4 else bytes((number << 3, 0))
+            with self.subTest(wire=number), self.assertRaisesRegex(ValueError, "Frame wire"):
+                bot.Frame.decode(required + wrong)
+        for value in (b"", bot.bytes_field(1, b"key"), bot.bytes_field(2, b"value")):
+            with self.subTest(header=value), self.assertRaisesRegex(ValueError, "Header 缺少"):
+                bot.Frame.decode(required + bot.bytes_field(5, value))
+        header = bot.bytes_field(1, b"") + bot.bytes_field(2, b"")
+        for number in (1, 2):
+            mutated = header + bytes((number << 3, 0))
+            with self.subTest(header_wire=number), self.assertRaisesRegex(ValueError, "Header wire"):
+                bot.Frame.decode(required + bot.bytes_field(5, mutated))
+        many = bot.Frame(headers=[("", "")] * bot.MAX_HEADERS)
+        self.assertEqual(bot.Frame.decode(many.encode()), many)
+        many.headers.append(("extra", "value"))
+        with self.assertRaisesRegex(ValueError, "headers 超限"):
+            bot.Frame.decode(many.encode())
+        pair = ("k", "x" * (bot.MAX_HEADER_BYTES // 2 - 6))
+        large = bot.Frame(headers=[pair, pair])
+        self.assertEqual(bot.Frame.decode(large.encode()), large)
+        large.headers[-1] = ("k", pair[1] + "x")
+        with self.assertRaisesRegex(ValueError, "headers 超限"):
+            bot.Frame.decode(large.encode())
+
+    def test_r1_a3_rest_retry_allowlist_and_short_token_expire(self):
+        client = bot.FeishuClient(bot.bot_config(self.config()))
+        retryable = (TimeoutError(), ConnectionResetError(), ConnectionAbortedError(), BrokenPipeError(),
+                     http.client.RemoteDisconnected(), socket.gaierror(socket.EAI_AGAIN, "temporary"))
+        permanent = (OSError(), ConnectionRefusedError(), http.client.BadStatusLine("bad"),
+                     socket.gaierror(socket.EAI_NONAME, "permanent"), ssl.SSLError())
+        for faults, count in ((retryable, 2), (permanent, 1)):
+            for fault in faults:
+                with self.subTest(fault=fault), patch.object(bot.time, "sleep") as pause:
+                    client.opener = Mock()
+                    client.opener.open.side_effect = URLError(fault) if isinstance(fault, OSError) else fault
+                    with self.assertRaises(mp.ShadowPMError):
+                        client.post("/fixture", {})
+                    self.assertEqual(client.opener.open.call_count, count)
+                    self.assertEqual(pause.call_count, count - 1)
+        for status in (429, 502, 503, 504, 400, 500, 501, 505):
+            with self.subTest(status=status), patch.object(bot.time, "sleep") as pause:
+                client.opener = Mock()
+                errors = [HTTPError(client.base, status, "", {}, io.BytesIO(b"{}")) for _ in range(2)]
+                client.opener.open.side_effect = errors
+                try:
+                    with self.assertRaises(mp.ShadowPMError):
+                        client.post("/fixture", {})
+                finally:
+                    for err in errors:
+                        err.close()
+                count = 2 if status in (429, 502, 503, 504) else 1
+                self.assertEqual(client.opener.open.call_count, count)
+                self.assertEqual(pause.call_count, count - 1)
+        with (patch.object(bot.time, "monotonic", return_value=100) as clock,
+              patch.object(client, "post", side_effect=[
+                  {"code": 0, "tenant_access_token": self.TOKEN, "expire": 5},
+                  {"code": 0, "tenant_access_token": "new-token", "expire": 1},
+              ]) as token_post):
+            self.assertEqual(client.get_tenant_access_token(), self.TOKEN)
+            self.assertEqual(client.token_deadline, 103)
+            clock.return_value = 102.99
+            self.assertEqual(client.get_tenant_access_token(), self.TOKEN)
+            token_post.assert_called_once()
+            clock.return_value = 103
+            self.assertEqual(client.get_tenant_access_token(), "new-token")
+            self.assertEqual(client.token_deadline, 104)
+
+    def test_r1_a4_only_complete_leading_mentions_of_this_bot_are_stripped(self):
+        client = bot.FeishuClient(bot.bot_config(self.config()))
+        mentions = [{"key": "@_user_1", "id": {"open_id": "ou_other"}},
+                    {"key": "@_user_2", "id": {"open_id": "ou_bot"}}]
+        cases = (
+            (" \t@_user_2 /help ", mentions, "/help"),
+            ("@_user_1 /help", mentions, "@_user_1 /help"),
+            ("@_user_2 /he@_user_1lp", mentions, "/he@_user_1lp"),
+            ("@_user_2/help", mentions, "@_user_2/help"),
+            ("@_user_20 /help", mentions, "@_user_20 /help"),
+            ("@_user_2 /help", [], "@_user_2 /help"),
+            ("prefix@_user_2 /help", mentions, "prefix@_user_2 /help"),
+            ("  @_user_3\n/help  ", None, "/help"),
+            ("/he@_user_3lp", None, "/he@_user_3lp"),
+            ("@_user_3/help", None, "@_user_3/help"),
+        )
+        with (patch.object(client, "get_tenant_access_token", return_value=self.TOKEN),
+              patch.object(client, "request_json", return_value={"code": 0, "bot": {"open_id": "ou_bot"}}) as rest,
+              patch.object(bot, "render_command", return_value=bot.card_result("fixture", "fixture")) as render):
+            for source, metadata, expected in cases:
+                with self.subTest(source=source, metadata=metadata):
+                    event = self.event(source, chat_type="group")
+                    if metadata is not None:
+                        event["event"]["message"]["mentions"] = metadata
+                    card = bot.handle_event(event, self.config(), bot_open_id=client.get_bot_open_id)
+                    self.assertEqual(render.call_args.args[0], expected)
+                    self.assertEqual(card["delivery_target"], "reply" if expected == "/help" else "direct_dm")
+            rest.assert_called_once_with("/open-apis/bot/v3/info", {"Authorization": "Bearer " + self.TOKEN})
+
+    def test_r1_a5_websocket_secret_filter_preserves_routing_values(self):
+        client = bot.FeishuClient(bot.bot_config(self.config()))
+        url = ("wss://socket.invalid/pbbp?service_id=33554433&device_id=1&other=route"
+               "&TICKET=fixture%2Fticket&%74oken=fixture%2Btoken&access_key=key-value&sign=sign-value"
+               "&signature=signature-value&secret=secret-value&auth=auth-value")
+        with patch.object(client, "post", return_value={"code": 0, "data": {"URL": url}}):
+            self.assertEqual(client.discover_endpoint().service_id, 33554433)
+        private = (url, "fixture%2Fticket", "fixture/ticket", "fixture%2Btoken", "fixture+token",
+                   "key-value", "sign-value", "signature-value", "secret-value", "auth-value")
+        for value in private:
+            with self.subTest(value=value):
+                self.assertEqual(bot.card_text(value, client.cfg, client.secrets()), "（已脱敏）")
+        routing = "service_id=33554433 device_id=1 other=route 状态第 1 条"
+        self.assertEqual(bot.card_text(routing, client.cfg, client.secrets()), routing)
+
+    def test_r1_b1_group_sensitive_routes_send_only_to_owner_dm(self):
+        sent = []
+
+        def respond(request, payload):
+            if "/internal" in request.path:
+                result = {"code": 0, "tenant_access_token": self.TOKEN}
+            else:
+                sent.append((request.path, request.headers["Authorization"], payload))
+                result = {"code": 0}
+            return 200, json.dumps(result).encode(), {}
+
+        direct = "/open-apis/im/v1/messages?receive_id_type=open_id"
+        with (local_server(respond) as url, fixture_repo() as repo,
+              patch.object(digest, "datetime") as clock):
+            clock.now.return_value = MORNING
+            cfg = self.config(url)
+            handler = bot.FeishuBot(cfg, repo)
+            with self.assertRaises(mp.ShadowPMError):
+                handler.client.send_direct_card("ou_unsafe\n", "title", "body", "blue")
+            self.assertEqual(handler.client.token, "")
+            workers = Mock()
+            workers.submit.side_effect = lambda function, *args: function(*args)
+            for index, (command, answer, private) in enumerate((
+                ("检查接口", reply("草稿机密例句"), "草稿机密例句"),
+                ("/digest 接口更新", digest_response(boss_view="内部机密例句"), "内部机密例句"),
+                ("/radar 普通变更", change_response(confirmation_card="变更机密例句"), "变更机密例句"),
+            )):
+                event = self.event(command, chat_type="group", event_id=f"evt_{index}", message_id=f"om_{index}")
+                with mock_model(answer):
+                    handler.dispatch(event, workers)
+                    status, stdout, stderr = run_phase_cli(bot, ["--stdin-event"], repo, cfg, json.dumps(event))
+                self.assertEqual((status, stderr), (0, ""), stderr)
+                self.assertEqual(json.loads(stdout)["delivery_target"], "direct_dm")
+                path, auth, payload = sent[-1]
+                self.assertEqual((path, auth), (direct, "Bearer " + self.TOKEN))
+                self.assertEqual((payload["receive_id"], payload["msg_type"]), ("ou_owner", "interactive"))
+                self.assertIn(private, json.loads(payload["content"])["elements"][0]["content"])
+            for group, message_id in (("group", "om_help_group"), ("p2p", "om_help_dm")):
+                event = self.event(chat_type=group, event_id=message_id, message_id=message_id)
+                handler.dispatch(event, workers)
+                status, stdout, stderr = run_phase_cli(bot, ["--stdin-event"], repo, cfg, json.dumps(event))
+                self.assertEqual((status, stderr), (0, ""))
+                self.assertEqual(json.loads(stdout)["delivery_target"], "reply")
+                self.assertEqual(sent[-1][0], f"/open-apis/im/v1/messages/{message_id}/reply")
+                self.assertNotIn("机密例句", sent[-1][2]["content"])
+            handler.dispatch(self.event("/digest", chat_type="group", open_id="ou_second_person"), workers)
+        self.assertEqual([row[0] for row in sent[:3]], [direct] * 3)
+        self.assertEqual((len(sent), workers.submit.call_count), (5, 5))
+
+    def test_r1_b2_capacity_precedes_ack_and_saturated_event_can_retry(self):
+        handler = bot.FeishuBot(self.config())
+        handler.slots = BoundedSemaphore(1)
+        workers, ws = Mock(), Mock()
+        frame = bot.Frame(10, 20, 17, 1, [("type", "event")])
+        codes = []
+
+        def send(opcode, ack):
+            self.assertEqual(opcode, 2)
+            self.assertEqual(bot.Frame.decode(ack).SeqID, frame.SeqID)
+            codes.append(json.loads(bot.Frame.decode(ack).payload)["code"])
+            if len(codes) == 1:
+                workers.submit.assert_not_called()
+                self.assertFalse(handler.slots.acquire(blocking=False))
+                self.assertTrue(handler.dedup.contains("evt_first", "om_first", monotonic()))
+
+        def deliver(event_id, message_id, *, open_id="ou_owner"):
+            payload = json.dumps(self.event(event_id=event_id, message_id=message_id, open_id=open_id)).encode()
+            handler.handle_event_frame(ws, frame, payload, workers)
+
+        ws.send.side_effect = send
+        deliver("evt_first", "om_first")
+        deliver("evt_first", "om_duplicate")
+        deliver("evt_retry", "om_retry")
+        deliver("evt_unauthorized", "om_unauthorized", open_id="ou_other")
+        self.assertEqual(codes, [200, 200, 429, 200])
+        workers.submit.assert_called_once()
+        self.assertFalse(handler.dedup.contains("evt_retry", "om_retry", monotonic()))
+        with patch.object(handler.client, "reply_card", side_effect=OSError), redirect_stderr(io.StringIO()):
+            function, *args = workers.submit.call_args.args
+            function(*args)
+        deliver("evt_retry", "om_retry")
+        self.assertEqual(codes[-1], 200)
+        self.assertEqual(workers.submit.call_count, 2)
+        self.assertTrue(handler.dedup.contains("evt_retry", "om_retry", monotonic()))
+
+    def test_r1_b2_failed_ack_releases_slot_and_rolls_back_dedup(self):
+        handler = bot.FeishuBot(self.config())
+        handler.slots = BoundedSemaphore(1)
+        ws, workers = Mock(), Mock()
+        frame = bot.Frame(headers=[("type", "event")])
+        payload = json.dumps(self.event()).encode()
+        ws.send.side_effect = bot.WebSocketError("fixture disconnect")
+        with self.assertRaises(bot.WebSocketError):
+            handler.handle_event_frame(ws, frame, payload, workers)
+        workers.submit.assert_not_called()
+        self.assertFalse(handler.dedup.contains("evt_fixture", "om_message", monotonic()))
+        ws.send.side_effect = None
+        handler.handle_event_frame(ws, frame, payload, workers)
+        self.assertEqual(bot.Frame.decode(ws.send.call_args.args[1]).payload, b'{"code":200}')
+        workers.submit.assert_called_once()
+
+    def test_r1_b3_all_model_messages_and_final_cards_mask_credentials_and_bom(self):
+        clauses = ("BOM cost: USD 450", "BOM unit price: $451", "BOM price $120 -> $150",
+                   "unit cost USD 320.50", "BOM total: EUR 1,200", "BOM: CNY 3850", "BOM US$452",
+                   "BOM 成本由九十元调至一百一十元")
+        table = "Part | Unit Price\n--- | ---\nA | EUR 1,301\nB | 1,302 CNY and US$1,303"
+        costs = "\n".join((*clauses, table))
+        private_amounts = ("USD 450", "$451", "$120", "$150", "320.50", "1,200", "3850", "US$452",
+                           "九十元", "一百一十元", "1,301", "1,302", "1,303")
+        masked = mp.mask_bom_costs(costs)
+        self.assertEqual(masked.count("[SECRET_BOM_COST]"), len(private_amounts))
+        for amount in private_amounts:
+            self.assertNotIn(amount, masked)
+
+        model_calls, cards = [], []
+        sensitive_text = ""
+
+        def respond(request, payload):
+            path = request.path
+            if path.endswith("chat/completions"):
+                model_calls.append(payload["messages"])
+                system = payload["messages"][0]["content"]
+                if "boss_view（" in system:
+                    return 200, envelope(digest_response(internal_view=sensitive_text)), {}
+                answer = reply()
+                answer["tldr_facts"] = sensitive_text
+                return 200, envelope(answer), {}
+            if path.endswith("/internal"):
+                return 200, json.dumps({"code": 0, "tenant_access_token": self.TOKEN}).encode(), {}
+            cards.append(json.loads(payload["content"]) if "content" in payload else payload["card"])
+            return 200, b'{"code":0}', {}
+
+        with fixture_repo() as repo, local_server(respond) as url:
+            cfg = self.config(url, FEISHU_WEBHOOK_URL=url + "/webhook-fixture",
+                              FEISHU_WEBHOOK_SECRET="fixture-webhook-signing-key")
+            credentials = (self.APP_ID, self.APP_SECRET, self.TOKEN, cfg["LLM_API_KEY"],
+                           cfg["FEISHU_WEBHOOK_URL"], cfg["FEISHU_WEBHOOK_SECRET"])
+            sensitive_text = " ".join(credentials) + "\n" + costs
+            (repo / "prompts/style_samples.md").write_text("样例来源\n" + sensitive_text, encoding="utf-8")
+            (repo / "kb/private/credentials-fixture.md").write_text("知识库来源\n" + sensitive_text, encoding="utf-8")
+            handler = bot.FeishuBot(cfg, repo)
+            handler.client.get_tenant_access_token()
+            active_cfg = {**cfg, "_active_credentials": handler.client.secrets}
+            # Exercise the actual final model filter even when no preparation function has run.
+            messages = [{"role": role, "content": sensitive_text} for role in ("system", "user", "assistant")]
+            mp.call_llm(messages, active_cfg)
+            self.assertEqual(messages[0]["content"], sensitive_text)
+            workers = Mock()
+            workers.submit.side_effect = lambda function, *args: function(*args)
+            handler.dispatch(self.event("待核对事实\n" + " ".join(credentials), chat_type="group"), workers)
+            digest.run_digest(active_cfg, repo, event_text=sensitive_text, now=MORNING, dry_run=True)
+            digest.send_feishu(sensitive_text, sensitive_text, active_cfg)
+        self.assertEqual((len(model_calls), len(cards)), (3, 2))
+        self.assertIn("样例来源", model_calls[1][0]["content"])
+        self.assertIn("知识库来源", model_calls[1][0]["content"])
+        for content in [item["content"] for call in model_calls for item in call] + [
+            json.dumps(card, ensure_ascii=False) for card in cards
+        ]:
+            for private in (*credentials, *private_amounts):
+                self.assertNotIn(private, content)
+        for item in model_calls[0]:
+            self.assertEqual(item["content"].count("[SECRET_BOM_COST]"), len(private_amounts))
+        self.assertIn("[SECRET_BOM_COST]", cards[0]["elements"][0]["content"])
+        self.assertIn("（已脱敏）", cards[1]["header"]["title"]["content"])
+
+    def test_r1_b4_pending_review_risk_and_final_confirmation_budget(self):
+        with fixture_repo() as repo:
+            for source, risk in (("/radar 范围外接口变更", "YELLOW"), ("/radar P0 事故延期质询", "RED")):
+                with self.subTest(risk=risk), mock_model(change_response(
+                    affected_modules=["无依赖的模块"], confirm_owners=[],
+                    confirmation_card="界" * 145 + "<at user_id=all>",
+                )):
+                    card = bot.handle_event(self.event(source), self.config(), repo)
+                self.assertIn(f"({risk})", card["title"])
+                self.assertIn("待补齐接口人", card["title"])
+                self.assertIn("待人工复核", card["markdown_body"])
+                self.assertIn("接口人依据不足", card["markdown_body"])
+                confirmation = card["markdown_body"].split("\n\n", 1)[0]
+                self.assertLessEqual(len(confirmation), 150)
+                self.assertNotIn("<at", confirmation)
+                self.assertNotRegex(confirmation, r"&(?:l(?:t(?:;/?a?)?)?)?…$")
+                if risk == "RED":
+                    self.assertIn("高危熔断", card["title"])
+                    self.assertTrue(confirmation.startswith(mp.RED_LOCK_PREFIX))
+            with mock_model(digest_response()):
+                self.assertIn("(YELLOW)", bot.handle_event(self.event("/digest 范围外变更"),
+                                                         self.config(), repo)["title"])
+
+        client = bot.FeishuClient(bot.bot_config(self.config()))
+        cases = (
+            ("界" * 143 + "<at id=all>", "&lt;at…"),
+            ("界" * 145 + "</at>", "界…"),
+            ("界" * 135 + "&lt;at abc uv", "abc…"),
+            (mp.RED_LOCK_PREFIX + "界" * 140, "界…"),
+        )
+        with (patch.object(client, "get_tenant_access_token", return_value="uv"),
+              patch.object(client, "post", return_value={"code": 0}) as post):
+            for draft, suffix in cases:
+                with self.subTest(draft=draft):
+                    client.send_direct_card("ou_owner", "title", draft + "\n\n待补齐接口人", "orange",
+                                            limit_confirmation=True)
+                    content = json.loads(post.call_args.args[1]["content"])["elements"][0]["content"]
+                    line, details = content.split("\n\n", 1)
+                    self.assertTrue(line.endswith(suffix), line)
+                    self.assertLessEqual(len(line), 150)
+                    self.assertEqual(details, "待补齐接口人")
+                    self.assertNotIn("uv", line)
+                    if draft.startswith(mp.RED_LOCK_PREFIX):
+                        self.assertTrue(line.startswith(mp.RED_LOCK_PREFIX))
+
+    def test_r1_b5_quiet_reports_defer_force_overrides_and_verified_urgency_alerts(self):
+        cfg = self.config()
+        with (fixture_repo() as repo, patch.object(digest, "datetime") as clock,
+              patch.object(digest, "best_effort_notice") as notice, patch.object(digest, "send_feishu") as webhook,
+              patch.object(digest, "collect_progress", return_value=("", [], []))):
+            clock.now.return_value = NIGHT
+            for command, response, marker, override in (
+                ("/digest", digest_response(boss_view="常规汇总标记", nuclear_alert=True), "常规汇总标记", "/digest --force"),
+                ("/radar", change_response(confirmation_card="常规变更标记"), "常规变更标记", "/radar --force"),
+            ):
+                with self.subTest(command=command), mock_model(response):
+                    offline = bot.handle_event(self.event(command + " 接口正常更新"), cfg, repo)
+                    self.assertIn(marker, offline["markdown_body"])
+                    card = bot.handle_event(self.event(command + " 接口正常更新"), cfg, repo, notify=True)
+                    self.assertIn("下班免打扰", card["markdown_body"])
+                    self.assertIn(override, card["markdown_body"])
+                    self.assertNotIn(marker, card["markdown_body"])
+                    self.assertFalse((repo / digest.INBOX).exists())
+                    self.assertIn(marker, (repo / bot.BOT_DM_INBOX).read_text(encoding="utf-8"))
+                    immediate = bot.handle_event(self.event(command + " --force\n接口正常更新"), cfg, repo, notify=True)
+                    self.assertIn(marker, immediate["markdown_body"])
+                    alias = "/摘要" if command == "/digest" else "/变更"
+                    alternate = bot.handle_event(self.event(alias + " force 接口正常更新"), cfg, repo, notify=True)
+                    self.assertIn(marker, alternate["markdown_body"])
+            notice.assert_not_called()
+            self.assertEqual(len(bot.read_dm_deferred(repo)), 2)
+            with mock_model(digest_response()):
+                inbox_only = bot.handle_event(self.event("/digest"), cfg, repo, notify=True)
+                self.assertIn("无新增", inbox_only["markdown_body"])
+            self.assertEqual(len(bot.read_dm_deferred(repo)), 2)
+            with (patch.object(digest, "collect_progress", return_value=("新进展", [], [])),
+                  mock_model(digest_response(boss_view="新进展的汇总")) as llm):
+                bot.handle_event(self.event("/digest"), cfg, repo, notify=True)
+            self.assertNotIn("常规汇总标记", str(llm.call_args.args[0]))
+            entries = bot.read_dm_deferred(repo)
+            self.assertEqual(len(entries), 3)
+            self.assertIn("新进展的汇总", entries[-1]["markdown_body"])
+            for now in (NIGHT, MORNING):
+                clock.now.return_value = now
+                for command, response in (("/digest", digest_response()), ("/radar", change_response())):
+                    with self.subTest(now=now, command=command), mock_model(response):
+                        urgent = bot.handle_event(self.event(command + " 样机起火冒烟，产线已停工"),
+                                                  cfg, repo, notify=True)
+                        self.assertEqual(urgent["risk_level"], "RED")
+                        self.assertIn(mp.RED_LOCK_PREFIX, urgent["markdown_body"])
+                        self.assertNotIn("下班免打扰", urgent["markdown_body"])
+            self.assertEqual([call.args[0] for call in notice.call_args_list], ["RED"] * 4)
+            self.assertEqual(len(bot.read_dm_deferred(repo)), 3)
+            self.assertFalse((repo / digest.INBOX).exists())
+            webhook.assert_not_called()
+
+    def test_r1_b6_sigint_and_sigterm_interrupt_reads_and_drain_acknowledged_reply(self):
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(signal=sig):
+                handler = bot.FeishuBot(self.config(), shutdown_timeout=1.5)
+                frame = bot.Frame(method=1, headers=[("type", "event")], payload=json.dumps(self.event()).encode())
+                ws = Mock()
+                read_blocked, interrupted, closed = Event(), Event(), Event()
+                reply_started, reply_finished = Event(), Event()
+                callbacks = {}
+                old_handlers = {kind: signal.getsignal(kind) for kind in (signal.SIGINT, signal.SIGTERM)}
+
+                def wait_for_interrupt():
+                    read_blocked.set()
+                    if not interrupted.wait(3):
+                        raise OSError("fixture WebSocket was not interrupted")
+                    return (2, frame.encode())  # Pending data must be discarded on shutdown.
+
+                def receive():
+                    return (2, frame.encode()) if ws.receive.call_count == 1 else wait_for_interrupt()
+
+                def install(kind, callback):
+                    callbacks[kind] = callback
+                    return old_handlers[kind]
+
+                def send_reply(*_, **__):
+                    reply_started.set()
+                    if closed.wait(3):
+                        reply_finished.set()
+
+                def trigger():
+                    if read_blocked.wait(3) and reply_started.wait(3):
+                        callback = callbacks.get(sig)
+                        if callback is not None:
+                            callback(sig, None)
+
+                ws.receive.side_effect = receive
+                ws.interrupt.side_effect = interrupted.set
+                ws.close.side_effect = closed.set
+                endpoint = bot.Endpoint("mock", 17, bot.Timing(count=0))
+                with (patch.object(bot.signal, "signal", side_effect=install) as register,
+                      patch.object(handler.client, "discover_endpoint", return_value=endpoint) as discover,
+                      patch.object(bot.WebSocket, "connect", return_value=ws),
+                      patch.object(handler.client, "reply_card", side_effect=send_reply) as rest):
+                    waiter = Thread(target=trigger, daemon=True)
+                    waiter.start()
+                    handler.run()
+                    waiter.join(3)
+                self.assertFalse(waiter.is_alive())
+                self.assertTrue(handler.stop_event.is_set())
+                self.assertTrue(reply_finished.is_set())
+                self.assertTrue(interrupted.is_set())
+                self.assertEqual(ws.receive.call_count, 2)
+                ws.close.assert_called_once()
+                discover.assert_called_once()
+                rest.assert_called_once()
+                codes = [bot.Frame.decode(call.args[1]).payload for call in ws.send.call_args_list
+                         if bot.Frame.decode(call.args[1]).method == 1]
+                self.assertEqual(codes, [b'{"code":200}'])
+                self.assertEqual({call.args[0] for call in register.call_args_list[:2]}, set(old_handlers))
+                self.assertEqual(dict(call.args for call in register.call_args_list[-2:]), old_handlers)
+
+    def test_r1_b6_sigterm_exits_during_backoff_and_with_a_stuck_worker(self):
+        script = """
+import json
+from threading import Event
+from unittest.mock import Mock, patch
+import sys
+from scripts import feishu_bot as bot
+
+cfg, event = map(json.loads, sys.argv[1:3])
+handler = bot.FeishuBot(cfg, shutdown_timeout=0.1)
+result = bot.Endpoint("fixture", 17, bot.Timing(reconnect=120, nonce=0))
+handler.client = Mock()
+handler.client.secrets.return_value = ()
+handler.client.discover_endpoint.return_value = result
+ws = Mock()
+interrupt = Event()
+ws.interrupt.side_effect = interrupt.set
+frame = bot.Frame(method=1, headers=[("type", "event")], payload=json.dumps(event).encode())
+ws.receive.side_effect = lambda: (2, frame.encode()) if ws.receive.call_count == 1 else interrupt.wait() and None
+
+def never_finishes(*args, **kwargs):
+    print("worker started", flush=True)
+    Event().wait()
+
+handler.client.reply_card.side_effect = never_finishes
+if sys.argv[3] == "backoff":
+    ws.receive.side_effect = None
+    ws.receive.return_value = None
+    original_wait = handler.stop_event.wait
+
+    def report_wait(timeout):
+        if timeout == 120:
+            print("backoff started", flush=True)
+        return original_wait(timeout)
+
+    handler.stop_event.wait = report_wait
+
+with patch.object(bot.WebSocket, "connect", return_value=ws):
+    handler.run()
+"""
+        for mode, banner in (("backoff", "backoff started"), ("worker", "worker started")):
+            with self.subTest(mode=mode), subprocess.Popen(
+                [sys.executable, "-c", script, json.dumps(self.config()), json.dumps(self.event()), mode],
+                cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            ) as child:
+                lines = []
+                ready = Event()
+
+                def read_banner():
+                    lines.append(child.stdout.readline().strip())
+                    ready.set()
+
+                reader = Thread(target=read_banner, daemon=True)
+                reader.start()
+                try:
+                    self.assertTrue(ready.wait(4), "subprocess did not reach the shutdown test")
+                    self.assertEqual(lines, [banner])
+                    child.send_signal(signal.SIGTERM)
+                    _, stderr = child.communicate(timeout=3)
+                    self.assertEqual(child.returncode, 0, stderr)
+                    self.assertEqual("部分已接收任务未完成" in stderr, mode == "worker")
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                        child.wait()
+                    reader.join(2)
+
+    def test_authorization_shape_and_pairing_boundaries(self):
+        cfg = bot.bot_config(self.config())
+        self.assertEqual(cfg["allowed_open_ids"], {"ou_owner"})
+        self.assertTrue(bot.is_authorized(self.event(), cfg))
+        self.assertTrue(bot.is_authorized(self.event(chat_type="group"), cfg))
+        for options in ({"sender": "app"}, {"sender": "bot"}, {"open_id": "ou_unknown"},
+                        {"open_id": "ou_unknown", "chat_type": "group"}, {"open_id": ""},
+                        {"chat_id": "oc_other", "chat_type": "group"}, {"chat_id": ""},
+                        {"chat_type": "topic"}, {"chat_type": None}, {"message_id": ""},
+                        {"message_id": "../path"}, {"kind": "im.message.recalled_v1"}):
+            with self.subTest(options=options):
+                self.assertFalse(bot.is_authorized(self.event(**options), cfg))
+        self.assertFalse(bot.is_authorized(self.event(chat_type="group"),
+                                           self.config(FEISHU_ALLOWED_CHAT_IDS="")))
+        self.assertFalse(bot.is_authorized({"header": [], "event": "bad"}, cfg))
+
+    def test_discovery_prints_only_pairing_ids(self):
+        handler = bot.FeishuBot(self.config(FEISHU_ALLOWED_OPEN_IDS=""), discover=True)
+        workers = Mock()
+        with (redirect_stdout(io.StringIO()) as stdout, patch.object(bot.mouthpiece, "call_llm") as llm,
+              patch.object(handler.client, "reply_card") as rest):
+            handler.dispatch(self.event("消息正文 " + self.APP_SECRET, chat_type="group", open_id="ou_other"), workers)
+            handler.dispatch(self.event(sender="app"), workers)
+        self.assertEqual(stdout.getvalue(), "chat_type=group open_id=ou_other chat_id=oc_private\n")
+        llm.assert_not_called()
+        rest.assert_not_called()
+        workers.submit.assert_not_called()
+
+    def test_stdin_help_nontext_and_invalid_input(self):
+        cfg = self.config()
+        with fixture_repo() as repo, patch.object(bot.mouthpiece, "call_llm") as llm:
+            for text in ("@_user_1  /help ", "/帮助"):
+                status, stdout, stderr = run_phase_cli(bot, ["--stdin-event"], repo, cfg, json.dumps(self.event(text)))
+                self.assertEqual((status, stderr), (0, ""))
+                card = json.loads(stdout)
+                self.assertEqual(card["header_color"], "blue")
+                for hint in ("/help", "/digest", "/radar", "回复草稿"):
+                    self.assertIn(hint, card["markdown_body"])
+            unsupported = bot.handle_event(self.event(message_type="image"), cfg, repo)
+            self.assertIn("当前仅支持文字消息", unsupported["markdown_body"])
+            for text in ("abc\x00def", "字" * (bot.MAX_INPUT_BYTES // 3 + 1), "\ud800"):
+                card = bot.handle_event(self.event(text), cfg, repo)
+                self.assertEqual(card["title"], "🔴 Shadow PM · 输入无效 (RED)")
+            ambiguous = self.event()
+            ambiguous["event"]["message"]["content"] = '{"text":"/help","text":"other"}'
+            self.assertIn("输入无效", bot.handle_event(ambiguous, cfg, repo)["title"])
+            self.assertIsNone(bot.handle_event(self.event(open_id="ou_blocked"), cfg, repo))
+            llm.assert_not_called()
+
+    def test_mouthpiece_risk_and_bom_on_model_and_card_wire(self):
+        cfg = self.config()
+        cases = (("同步接口版本", "客户", "GREEN", "green"),
+                 ("接口没对齐都是他们的问题，找他们确认", "研发", "YELLOW", "orange"),
+                 ("老板追问 P0 事故，请确认正式交付日期", "老板", "RED", "red"),
+                 ("顺手把红外追踪也加上吧", "客户", "YELLOW", "orange"))
+        with fixture_repo() as repo:
+            for source, role, risk, color in cases:
+                with self.subTest(role=role, risk=risk):
+                    model_draft = "保证 2026-12-08 交付" if risk == "RED" else "我先核对接口"
+                    model = reply(model_draft, role=role, risk=risk)
+                    model["tldr_facts"] = "BOM底价3850元；BOM成本三千八百五十元"
+                    if risk == "RED":
+                        source += "\nBOM底价3850元；BOM成本三千八百五十元"
+                    with mock_model(model) as llm:
+                        card = bot.handle_event(self.event(source), cfg, repo)
+                    self.assertEqual((card["header_color"], card["risk_level"]), (color, risk))
+                    self.assertEqual(card["title"], f"{bot.RISK_ICON[risk]} Shadow PM · {risk}")
+                    wire = str(llm.call_args.args[0])
+                    body = card["markdown_body"]
+                    for private in ("3850", "三千八百五十", mp.REFERENCE.strip()):
+                        self.assertNotIn(private, wire)
+                        self.assertNotIn(private, body)
+                    if risk == "RED":
+                        self.assertIn(mp.RED_LOCK_PREFIX, body)
+                        self.assertNotRegex(body, r"2026-12-08|保证|赔付")
+                    else:
+                        self.assertIn("SECRET_BOM_COST", body)
+            with mock_model(reply("硬件组导致故障，接口要重测", role="客户")):
+                body = bot.handle_event(self.event("接口状态"), cfg, repo)["markdown_body"]
+                self.assertNotIn("硬件组导致故障", body)
+
+    def test_red_desktop_alert_obeys_quiet_hours(self):
+        cfg = self.config()
+        with (fixture_repo() as repo, mock_model(reply(risk="RED")),
+              patch.object(digest, "datetime") as clock, patch.object(digest, "best_effort_notice") as notice):
+            clock.now.return_value = NIGHT
+            routine = bot.handle_event(self.event("核对正式交期"), cfg, repo, notify=True)
+            self.assertIn(mp.RED_LOCK_PREFIX, routine["markdown_body"])
+            notice.assert_not_called()
+            emergency = bot.handle_event(self.event("样机起火冒烟，产线停工"), cfg, repo, notify=True)
+            self.assertIn(mp.RED_LOCK_PREFIX, emergency["markdown_body"])
+            notice.assert_called_once_with("RED", "飞书回复草稿已加锁，请人工审阅")
+
+    def test_digest_and_radar_aliases_use_dry_run(self):
+        cfg = self.config()
+        with fixture_repo() as repo, patch.object(digest, "send_feishu") as webhook:
+            for alias in ("/digest", "/摘要"):
+                with mock_model(digest_response()) as llm:
+                    card = bot.handle_event(self.event(alias + " 请核对接口"), cfg, repo)
+                self.assertEqual(card["header_color"], "blue")
+                self.assertTrue(all(view in card["markdown_body"] for view in ("老板视角", "客户视角", "内部视角")))
+                llm.assert_called_once()
+                with patch.object(digest, "collect_progress", return_value=("", [], [])), mock_model({}) as llm:
+                    card = bot.handle_event(self.event(alias), cfg, repo)
+                self.assertIn("无新增", card["markdown_body"])
+                llm.assert_not_called()
+            for alias in ("/radar", "/变更"):
+                with mock_model(change_response(confirmation_card="确认电源基线。" * 50)):
+                    card = bot.handle_event(self.event(alias + " 电源普通变更"), cfg, repo)
+                self.assertEqual(card["header_color"], "orange")
+                self.assertLessEqual(len(card["markdown_body"]), 150)
+                with mock_model({}) as llm:
+                    hint = bot.handle_event(self.event(alias), cfg, repo)
+                self.assertIn("粘贴变更内容", hint["markdown_body"])
+                llm.assert_not_called()
+            webhook.assert_not_called()
+        with patch.object(digest, "run_digest", return_value={"risk_level": "RED", "markdown": "待确认"}) as run:
+            self.assertEqual(bot.handle_event(self.event("/digest"), cfg)["header_color"], "red")
+            run.assert_called_once_with(cfg, ROOT, event_text=None, slot="event", force=True, dry_run=True)
+
+    def test_strict_remote_transport_and_proxy_rules(self):
+        with patch.dict(os.environ, {}, clear=True):
+            cfg = self.config(ALLOW_INSECURE_HTTP="true")
+            for url, ws in (("http://remote.example", False),
+                            (f"ws://remote.example/?ticket={self.TICKET}", True),
+                            ("https://user:pw@remote.example", False),
+                            ("wss://remote.example/\rx", True)):
+                with self.subTest(url=url), self.assertRaises(mp.ShadowPMError) as rejected:
+                    bot.route_url(url, cfg, websocket=ws)
+                self.assertNotIn(self.TICKET, str(rejected.exception))
+            for proxy in ("socks5://127.0.0.1:7890", "https://127.0.0.1:7890"):
+                with self.subTest(proxy=proxy), self.assertRaises(mp.ShadowPMError):
+                    bot.route_url("wss://remote.example/service", {**cfg, "ALL_PROXY": proxy}, websocket=True)
+            with self.assertRaises(mp.ShadowPMError):
+                bot.route_url("http://127.0.0.1:1", {**cfg, "NO_PROXY": "", "HTTP_PROXY": "http://remote.proxy"})
+            for host in ("localhost", "127.0.0.1", "[::1]"):
+                self.assertEqual(bot.route_url(f"ws://{host}:1", cfg, websocket=True)[0].port, 1)
+            proxy = "http://127.0.0.1:8888"
+            self.assertEqual(bot.route_url("wss://remote.example/ws", {**cfg, "ALL_PROXY": proxy},
+                                           websocket=True)[1], {"https": proxy})
+            self.assertEqual(bot.route_url("wss://remote.example/ws",
+                                           {**cfg, "ALL_PROXY": proxy, "NO_PROXY": "remote.example"},
+                                           websocket=True)[1], {})
+
+    def test_fragments_bounds_expiration_and_dedup(self):
+        fragments = bot.Fragments()
+
+        def add(total, index, body=b"x", now=1, msg_id="msg-id"):
+            return fragments.add({"sum": total, "seq": index, "message_id": msg_id}, body, now)
+
+        self.assertIsNone(add("2", "1", b"b"))
+        self.assertEqual(add("2", "0", b"a"), b"ab")
+        self.assertIsNone(add("0", "0"))
+        self.assertIsNone(add("33", "0"))
+        self.assertIsNone(add("2", "2"))
+        self.assertIsNone(add("2", "x"))
+        self.assertIsNone(add("2", "0", b"q" * bot.MAX_FRAME_BYTES))
+        self.assertIsNone(add("2", "1", b"z"))
+        self.assertFalse(fragments.pending)
+        for index in range(20):
+            self.assertIsNone(add("2", "0", now=2, msg_id=f"msg-{index}"))
+        self.assertEqual(len(fragments.pending), 16)
+        self.assertIsNone(add("2", "1", now=62, msg_id="msg-19"))
+        self.assertEqual(len(fragments.pending), 1)
+
+        dedup = bot.Deduplication()
+        self.assertTrue(dedup.add("event-a", "message-a", 1))
+        self.assertFalse(dedup.add("event-a", "message-b", 2))
+        self.assertFalse(dedup.add(None, "message-a", 2))
+        self.assertTrue(dedup.add(None, "message-a", 601))
+        for index in range(600):
+            self.assertTrue(dedup.add(f"event{index}", f"msg{index}", 602))
+        self.assertLessEqual(len(dedup.seen), 1024)
+
+    def test_rest_retry_token_refresh_and_wire_sanitization(self):
+        issued, replies = [], []
+        token_two = self.TOKEN + "-second"
+
+        def respond(handler, payload):
+            if "/internal" in handler.path:
+                issued.append(payload)
+                token = self.TOKEN if len(issued) == 1 else token_two
+                return 200, json.dumps({"code": 0, "tenant_access_token": token, "expire": 3600}).encode(), {}
+            replies.append((handler.path, handler.headers["Authorization"], payload))
+            if len(replies) == 1:
+                return 429, b"busy", {}
+            if len(replies) == 2:
+                return 401, b'{"code":99991663}', {}
+            return 200, b'{"code":0}', {}
+
+        with local_server(respond) as url:
+            cfg = self.config(url, FEISHU_WEBHOOK_SECRET="fixture-signing-key")
+            client = bot.FeishuClient(bot.bot_config(cfg))
+            client.remember_secrets(self.TICKET)
+            with self.assertRaises(mp.ShadowPMError):
+                client.reply_card("../bad", "title", "body", "blue")
+            self.assertFalse(issued)
+            text = " ".join((self.APP_ID, self.APP_SECRET, self.TOKEN, token_two, self.TICKET,
+                             cfg["FEISHU_WEBHOOK_SECRET"], cfg["LLM_API_KEY"],
+                             '<AT id=all>所有人</at>\nBOM成本100元；BOM底价三千元'))
+            client.reply_card("om_valid", text, text, "green")
+            self.assertEqual(client.get_tenant_access_token(), token_two)
+        self.assertEqual(issued, [{"app_id": self.APP_ID, "app_secret": self.APP_SECRET}] * 2)
+        self.assertEqual(len(replies), 3)
+        self.assertEqual(replies[0], replies[1])
+        self.assertEqual(replies[2][1], "Bearer " + token_two)
+        self.assertEqual(replies[0][2]["uuid"], replies[2][2]["uuid"])
+        self.assertTrue(all(row[0] == "/open-apis/im/v1/messages/om_valid/reply" for row in replies))
+        for _, auth, payload in replies:
+            self.assertEqual(payload["msg_type"], "interactive")
+            content = payload["content"]
+            for private in (self.APP_ID, self.APP_SECRET, self.TOKEN, self.TICKET, "fixture-signing-key",
+                            cfg["LLM_API_KEY"], "100元", "三千元", auth.removeprefix("Bearer ")):
+                self.assertNotIn(private, content)
+            self.assertNotRegex(content, r"(?i)</?at\b")
+            self.assertIn("&lt;AT", content)
+
+    def test_rest_errors_are_sanitized_and_redirects_disabled(self):
+        sensitive = " ".join((self.TOKEN, self.APP_ID, self.APP_SECRET, self.TICKET))
+        statuses = [(302, b"", {"Location": "/" + self.TICKET}),
+                    (200, json.dumps({"code": False, "msg": sensitive}).encode(), {}),
+                    (201, b'{"code":0}', {})]
+        seen = []
+
+        def respond(handler, _):
+            seen.append(handler.path)
+            return statuses.pop(0)
+
+        with local_server(respond) as url:
+            client = bot.FeishuClient(bot.bot_config(self.config(url)))
+            for _ in range(3):
+                with self.assertRaises(mp.ShadowPMError) as rejected:
+                    client.get_tenant_access_token()
+                for secret in sensitive.split():
+                    self.assertNotIn(secret, str(rejected.exception))
+        self.assertEqual(seen, ["/open-apis/auth/v3/tenant_access_token/internal"] * 3)
+        with patch.object(bot.mouthpiece, "process", side_effect=mp.ShadowPMError(sensitive)):
+            body = bot.handle_event(self.event("检查接口"), self.config(), extra_secrets=(self.TOKEN, self.TICKET))
+        self.assertEqual(body["header_color"], "red")
+        self.assertFalse(any(secret in body["markdown_body"] for secret in sensitive.split()))
+
+    def test_full_loopback_long_connection_ack_precedes_model_completion(self):
+        requests = []
+        model_started = Event()
+        allow_model = Event()
+        replies_done = Event()
+        user_payload = json.dumps(self.event("请核对接口", message_id="om_primary")).encode()
+        split = len(user_payload) // 2
+        frames = [
+            bot.Frame(10 + index, 20 + index, 17, 1,
+                      [("type", "event"), ("message_id", "pbbp-event"), ("sum", "2"), ("seq", str(index))],
+                      payload=chunk, LogIDNew="new-log")
+            for index, chunk in enumerate((user_payload[:split], user_payload[split:]))
+        ]
+        duplicate = bot.Frame(12, 22, 17, 1, [("type", "event")], payload=user_payload)
+        help_event = self.event("/help", event_id="evt_second", message_id="om_second")
+        second = bot.Frame(13, 23, 17, 1, [("type", "event")], payload=json.dumps(help_event).encode())
+        unauthorized = bot.Frame(14, 24, 17, 1, [("type", "event")],
+                                 payload=json.dumps(self.event(open_id="ou_unknown")).encode())
+
+        def server(sock, incoming):
+            path, _ = self.upgrade(sock, incoming)
+            self.assertIn(f"?service_id=17&ticket={self.TICKET}", path)
+            opcode, raw = self.read_client_frame(incoming)
+            self.assertEqual(opcode, 2)
+            self.assertEqual(bot.Frame.decode(raw), bot.Frame(service=17, headers=[("type", "ping")]))
+            pong = bot.Frame(service=17, headers=[("type", "pong")],
+                             payload=b'{"PingInterval":21,"ReconnectInterval":765}')
+            sock.sendall(self.ws_wire(2, pong.encode()) + self.ws_wire(2, b"\x08\x80"))
+            for frame in [*frames, duplicate, unauthorized, second]:
+                sock.sendall(self.ws_wire(2, frame.encode()))
+            for frame in (frames[-1], duplicate, unauthorized, second):
+                opcode, ack = self.read_client_frame(incoming)
+                self.assertEqual(opcode, 2)
+                self.assertEqual(bot.Frame.decode(ack),
+                                 bot.Frame(frame.SeqID, frame.LogID, 17, 1, frame.headers + [("biz_rt", "0")],
+                                           payload=b'{"code":200}', LogIDNew=frame.LogIDNew))
+            self.assertTrue(model_started.wait(2))
+            self.assertFalse(allow_model.is_set())
+            allow_model.set()
+            self.assertTrue(replies_done.wait(2))
+            sock.sendall(self.ws_wire(8, b"\x03\xe8"))
+            self.assertEqual(self.read_client_frame(incoming), (8, b"\x03\xe8"))
+
+        def respond(handler, payload):
+            requests.append((handler.path, dict(handler.headers), payload))
+            if handler.path == "/callback/ws/endpoint":
+                result = {"code": 0, "data": {
+                    "URL": f"ws://127.0.0.1:{port}/pbbp?service_id=17&ticket={self.TICKET}",
+                    "ClientConfig": {"PingInterval": 90, "ReconnectCount": 0},
+                }}
+            elif "/internal" in handler.path:
+                result = {"code": 0, "tenant_access_token": self.TOKEN, "expire": 7200}
+            else:
+                result = {"code": 0}
+                if sum(path.endswith("/reply") for path, _, _ in requests) == 2:
+                    replies_done.set()
+            return 200, json.dumps(result).encode(), {}
+
+        def model(*_args, **_kwargs):
+            model_started.set()
+            if not allow_model.wait(5):
+                raise mp.ShadowPMError("fixture ACK not received")
+            return json.dumps(reply("核对后同步 " + self.TICKET + " " + self.TOKEN)), {}
+
+        from concurrent.futures import ThreadPoolExecutor
+        with (self.tcp_server(server) as port, local_server(respond) as http, fixture_repo() as repo,
+              patch.object(bot.mouthpiece, "call_llm", side_effect=model) as llm,
+              ThreadPoolExecutor(max_workers=2) as workers):
+            handler = bot.FeishuBot(self.config(http), repo)
+            endpoint = handler.client.discover_endpoint()
+            ws = bot.WebSocket.connect(endpoint.url, handler.cfg)
+            try:
+                handler.read_events(ws, endpoint, workers)
+            finally:
+                allow_model.set()
+                ws.close()
+        self.assertEqual((endpoint.timing.ping, endpoint.timing.reconnect), (21, 600))
+        llm.assert_called_once()
+        self.assertEqual(requests[0][2], {"AppID": self.APP_ID, "AppSecret": self.APP_SECRET})
+        self.assertEqual({key.lower(): val for key, val in requests[0][1].items()}["locale"], "zh")
+        self.assertEqual(requests[1][2], {"app_id": self.APP_ID, "app_secret": self.APP_SECRET})
+        self.assertEqual(len(requests), 4)
+        self.assertEqual({path for path, _, _ in requests[2:]},
+                         {"/open-apis/im/v1/messages/om_primary/reply", "/open-apis/im/v1/messages/om_second/reply"})
+        for _, headers, payload in requests[2:]:
+            self.assertEqual(headers["Authorization"], "Bearer " + self.TOKEN)
+            self.assertNotIn(self.TOKEN, payload["content"])
+            self.assertNotIn(self.TICKET, payload["content"])
+        primary = next(payload for path, _, payload in requests if "/om_primary/" in path)
+        self.assertEqual(json.loads(primary["content"])["header"]["template"], "green")
+
+    def test_r2_b1_deferred_bot_reports_stay_isolated_from_group_webhook_and_drain_to_owner_dm(self):
+        cfg = self.config() | {"FEISHU_WEBHOOK_URL": "https://example.invalid/group-hook"}
+        with (fixture_repo() as repo, patch.object(digest, "datetime") as clock,
+              patch.object(digest, "send_feishu") as webhook,
+              patch.object(digest, "collect_progress", return_value=("", [], [])),
+              mock_model(digest_response(boss_view="私密老板结论"))):
+            clock.now.return_value = NIGHT
+            card = bot.handle_event(self.event("/digest 夜间常规同步", chat_type="group"), cfg, repo, notify=True)
+            self.assertEqual(card["delivery_target"], "direct_dm")
+            self.assertIn("私聊队列", card["markdown_body"])
+            # Morning scheduled digest must NOT pick up the bot-deferred DM report into a group webhook.
+            morning = digest.run_digest(cfg, repo, now=MORNING, force=False)
+            self.assertEqual(morning["status"], "no_updates")
+            webhook.assert_not_called()
+            # Draining via bot client sends strictly to the authorized open_id DM and clears only on success.
+            client = Mock()
+            client.send_direct_card.side_effect = mp.ShadowPMError("临时失败", 3)
+            with self.assertRaises(mp.ShadowPMError):
+                bot.drain_dm_deferred(client, cfg, repo, now=MORNING)
+            self.assertEqual(len(bot.read_dm_deferred(repo)), 1)
+            client.send_direct_card.side_effect = None
+            drained = bot.drain_dm_deferred(client, cfg, repo, now=MORNING)
+            self.assertEqual(drained, 1)
+            self.assertEqual(client.send_direct_card.call_args.args[0], "ou_owner")
+            self.assertIn("私密老板结论", client.send_direct_card.call_args.args[2])
+            self.assertEqual(bot.read_dm_deferred(repo), [])
+
+    def test_r2_b3_multiline_bom_price_masked_in_model_wire_and_card(self):
+        source = "BOM cost per unit (USD):\n450.00\n"
+        wire = []
+        with (fixture_repo() as repo,
+              local_server(lambda _, payload: (wire.append(json.dumps(payload, ensure_ascii=False)) or 200,
+                                               envelope(reply("BOM cost per unit (USD):\n450.00")), {})) as url):
+            cfg = self.config() | fake_config(url)
+            card = bot.handle_event(self.event(source), cfg, repo)
+        self.assertNotIn("450", wire[0])
+        self.assertNotIn("450", card["markdown_body"])
+        self.assertIn("[SECRET_BOM_COST]", wire[0])
+
+    def test_r2_b4_radar_keeps_warnings_for_sufficient_owners_and_error_title_marks_red(self):
+        cfg = self.config()
+        with fixture_repo() as repo:
+            # Sufficient owners + warning (e.g. residual secret/BOM redaction warning)
+            with mock_model(change_response(
+                confirm_owners=["硬件-张工", "嵌入-王工"],
+                confirmation_card="确认 UART 变更，涉及 [SECRET_BOM_COST]",
+            )):
+                card = bot.handle_event(self.event("/radar UART 变更"), cfg, repo)
+            self.assertEqual(card["risk_level"], "GREEN")
+            self.assertIn("校验提示", card["markdown_body"])
+            self.assertIn("已拦截敏感内容", card["markdown_body"])
+            self.assertLessEqual(len(card["markdown_body"].partition("\n\n")[0]), 150)
+            with patch.object(mp, "call_llm", side_effect=mp.ShadowPMError("失败", 3)):
+                err = bot.handle_event(self.event("普通消息"), cfg, repo)
+            self.assertIn("RED", err["title"])
+            self.assertEqual(err["risk_level"], "RED")
+
+    def test_r2_b5_off_hours_bare_digest_with_local_incident_alerts_on_compilation_failure(self):
+        cfg = self.config()
+        with (fixture_repo() as repo, patch.object(digest, "datetime") as clock,
+              patch.object(digest, "collect_progress", return_value=("现场样机起火停线", [], [])),
+              patch.object(mp, "call_llm", side_effect=mp.ShadowPMError("LLM 不可用", 3)),
+              patch.object(digest, "best_effort_notice") as notice):
+            clock.now.return_value = NIGHT
+            card = bot.handle_event(self.event("/digest"), cfg, repo, notify=True)
+            self.assertEqual(card["risk_level"], "RED")
+            self.assertIn("RED", card["title"])
+            notice.assert_called_once()
+            self.assertEqual(notice.call_args.args[0], "RED")
+
+    def test_r2_b6_stop_interrupts_socket_during_handshake(self):
+        accepted = bot.threading.Event()
+        release = bot.threading.Event()
+
+        def stall_server(_conn, _incoming):
+            accepted.set()
+            release.wait(5)
+
+        with self.tcp_server(stall_server) as port, fixture_repo() as repo:
+            handler = bot.FeishuBot(self.config(), repo)
+            errors = []
+
+            def connect():
+                try:
+                    bot.WebSocket.connect(
+                        f"ws://127.0.0.1:{port}/pbbp?service_id=1", handler.cfg,
+                        stop_event=handler.stop_event, on_socket=handler.set_connecting_socket,
+                    )
+                except Exception as exc:
+                    errors.append(exc)
+
+            worker = bot.threading.Thread(target=connect)
+            worker.start()
+            self.assertTrue(accepted.wait(3))
+            started = bot.time.monotonic()
+            handler.request_stop()
+            worker.join(3)
+            release.set()
+            self.assertFalse(worker.is_alive())
+            self.assertLess(bot.time.monotonic() - started, 2.0)
+            self.assertEqual(len(errors), 1)
 
 
 if __name__ == "__main__":

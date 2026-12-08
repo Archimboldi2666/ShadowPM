@@ -83,6 +83,11 @@ RETRY_HTTP = (429, 502, 503, 504)
 RETRY_TRANSPORT = (TimeoutError, ConnectionResetError, ConnectionAbortedError, BrokenPipeError,
                    http.client.RemoteDisconnected)
 RETRY_BACKOFF = 0.1
+AT_TAG = re.compile(r"</?at\b", re.I)
+
+
+def neutralize_mentions(text):
+    return AT_TAG.sub(lambda match: "&lt;" + match[0][1:], text)
 
 
 def off_hours_window(cfg):
@@ -170,14 +175,7 @@ def make_redactor(repo_root, cfg):
     return None
 
 
-def mask_credentials(text, cfg):
-    for value in sorted({cfg.get(key, "").strip() for key in (
-        "LLM_API_KEY", "FEISHU_WEBHOOK_URL", "FEISHU_WEBHOOK_SECRET",
-    )} - {""}, key=len, reverse=True):
-        text = text.replace(value, "（已脱敏）")
-    return text
-
-
+mask_credentials = mouthpiece.mask_credentials
 mask_bom_costs = mouthpiece.mask_bom_costs
 
 
@@ -400,15 +398,18 @@ def report_entry(title, now, markdown):
 
 
 @contextmanager
-def emergency_on_failure(title, risk, urgent, cfg, repo_root, now, *, dry_run=False):
+def emergency_on_failure(title, risk, urgent, cfg, repo_root, now, *, dry_run=False,
+                         alert_on_urgent_failure=False, notified=None):
     try:
         yield
     except (ShadowPMError, OSError, ValueError):
-        if not dry_run and urgent:
+        if (not dry_run or alert_on_urgent_failure) and urgent:
             failed_at = now or datetime.now()
             if is_off_hours(failed_at, cfg):
                 message = f"{title}处理失败，请立即核实现场与投递状态"
                 best_effort_notice("RED", message)
+                if notified is not None:
+                    notified.append(True)
                 path = repo_root / "logs/digests" / f"{failed_at:%Y-%m-%d}-emergency-{uuid4().hex}.md"
                 try:
                     local_files.atomic_write(repo_root, path, report_entry(title, failed_at, render_risk(message, risk)))
@@ -438,7 +439,7 @@ def deliver_or_defer(title, body, cfg, repo_root=ROOT, *, risk, urgent, now=None
         result["path"] = path
     else:
         # Neutralize rich-text mention tags in drafts carried by the personal card.
-        body = re.sub(r"</?at\b", lambda match: match[0].replace("<", "&lt;"), markdown, flags=re.I)
+        body = neutralize_mentions(markdown)
         color = {"RED": "red", "YELLOW": "orange"}.get(risk, header_color) if not urgent else header_color
         send_feishu(title, body, cfg, urgent=urgent, header_color=color, opener=opener)
     if use_local or urgent or (risk == "RED" and force):
@@ -652,7 +653,8 @@ def decode_event_input(data):
 
 
 def run_digest(cfg, repo_root=ROOT, *, event_text=None, now=None, slot="morning", since_hours=24,
-               force=False, local=False, dry_run=False, opener=None):
+               force=False, local=False, dry_run=False, opener=None, preview_quiet_inbox=True,
+               alert_on_urgent_failure=False, urgent_notified=None):
     started_at = now or datetime.now()
     off_hours = is_off_hours(started_at, cfg)
     scheduled = event_text is None
@@ -665,12 +667,13 @@ def run_digest(cfg, repo_root=ROOT, *, event_text=None, now=None, slot="morning"
     title = "项目摘要"
     compile_now = not off_hours or force or urgent or dry_run
     claim = scheduled and (not off_hours or force) and not dry_run
-    with emergency_on_failure(title, risk, urgent, cfg, repo_root, now, dry_run=dry_run):
+    with emergency_on_failure(title, risk, urgent, cfg, repo_root, now, dry_run=dry_run,
+                              alert_on_urgent_failure=alert_on_urgent_failure, notified=urgent_notified):
         inbox_context = inbox_batch(repo_root, claim=claim) if scheduled else nullcontext(((), False))
         with inbox_context as (batch, in_flight):
             if in_flight and not urgent:
                 return {"status": "inbox_in_flight", "has_updates": True, "risk_level": risk, "warnings": warnings}
-            include_inbox = batch and (not off_hours or force or (dry_run and not urgent))
+            include_inbox = batch and (not off_hours or force or (dry_run and preview_quiet_inbox and not urgent))
             inbox = "\n\n".join(body for _, body in batch) if include_inbox else ""
             if not raw_text and not inbox:
                 status = "deferred_to_morning" if batch else "no_updates"
@@ -702,6 +705,8 @@ def run_digest(cfg, repo_root=ROOT, *, event_text=None, now=None, slot="morning"
                                         opener=opener, defer_body=deferred_source)
             if claim and inbox and delivery["status"].startswith("delivered_"):
                 acknowledge_inbox(repo_root, batch)
+            if dry_run and deferred_source is not None:
+                delivery["deferred_markdown"] = render_risk(deferred_source, risk) if deferred_source else ""
             return {**fields, **delivery, "has_updates": True}
 
 

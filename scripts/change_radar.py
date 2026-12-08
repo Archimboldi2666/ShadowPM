@@ -22,6 +22,7 @@ else:
 ROOT = mouthpiece.ROOT
 ShadowPMError = mouthpiece.ShadowPMError
 MAX_CARD_CHARS = 150
+RENDERED_TOKEN = re.compile(r"&lt;/?at\b|（已脱敏）|\[SECRET_BOM_COST\]", re.I)
 MAX_INPUT_BYTES = 512 * 1024
 RED_CONFIRMATION = "先核对变更事实与影响范围。请相关接口人补齐当前版本和验证记录，再一起确认处置方案。"
 OWNER_REVIEW_CARD = "请核对本次变更的接口和下游影响，并确认哪些接口人需要参与验证。"
@@ -106,13 +107,22 @@ def ground_owners(owners, modules, dependencies, clean):
     return unique_names(grounded, clean, owners=True)[:4], rejected
 
 
+def limit_card(card):
+    if len(card) > MAX_CARD_CHARS:
+        end = MAX_CARD_CHARS - 1
+        for token in RENDERED_TOKEN.finditer(card, max(0, end - len("[SECRET_BOM_COST]"))):
+            if token.start() < end < token.end():
+                end = token.start()
+                break
+        card = card[:end].rstrip(" \t\r\n，、：；,;:") + "…"
+    return card
+
+
 def finalize_card(card, risk):
-    card = card.replace(mouthpiece.RED_LOCK_PREFIX.rstrip(), "").strip()
     if risk == "RED":
         return mouthpiece.RED_LOCK_PREFIX + RED_CONFIRMATION
-    if len(card) > MAX_CARD_CHARS:
-        card = card[:MAX_CARD_CHARS - 1].rstrip(" \t\r\n，、：；,;:") + "…"
-    return card
+    card = card.replace(mouthpiece.RED_LOCK_PREFIX.rstrip(), "")
+    return limit_card(digest_push.neutralize_mentions(" ".join(card.splitlines()).strip()))
 
 
 def compile_change(raw_text, dependencies, cfg, redactor, opener=None, *, risk, warnings):
@@ -150,7 +160,8 @@ def read_dependencies(repo_root):
                                  limit=MAX_INPUT_BYTES)
 
 
-def process_change(raw_text, cfg, repo_root=ROOT, *, now=None, force=False, local=False, dry_run=False, opener=None):
+def process_change(raw_text, cfg, repo_root=ROOT, *, now=None, force=False, local=False, dry_run=False,
+                   opener=None, alert_on_urgent_failure=False, urgent_notified=None):
     digest_push.off_hours_window(cfg)
     raw_text = decode_input(raw_text.encode("utf-8"))
     if not raw_text.strip():
@@ -159,7 +170,8 @@ def process_change(raw_text, cfg, repo_root=ROOT, *, now=None, force=False, loca
     risk = digest_push.risk_level(raw_text, urgent)
     title = "变更影响确认卡"
     warnings = []
-    with digest_push.emergency_on_failure(title, risk, urgent, cfg, repo_root, now, dry_run=dry_run):
+    with digest_push.emergency_on_failure(title, risk, urgent, cfg, repo_root, now, dry_run=dry_run,
+                                          alert_on_urgent_failure=alert_on_urgent_failure, notified=urgent_notified):
         redactor = digest_push.make_redactor(repo_root, cfg)
         try:
             dependencies = read_dependencies(repo_root)
