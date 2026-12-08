@@ -25,6 +25,12 @@ RED_LOCK_PREFIX = "【红灯高危-请人工审阅后再删掉本行】\n"
 VALID_ROLES = ("客户", "研发", "老板", "未知")
 VALID_RISKS = ("GREEN", "YELLOW", "RED")
 VALID_REASONING_EFFORTS = ("minimal", "low", "medium", "high", "xhigh")
+NOTIFY_STYLES = {
+    "GREEN": ("🟢 Shadow PM · GREEN", "🟩 安全放行", ""),
+    "YELLOW": ("🟡 Shadow PM · YELLOW", "🟨 避坑预警", "Pop"),
+    "RED": ("🔴 Shadow PM · RED", "🟥 红灯熔断", "Sosumi"),
+    "ERROR": ("⛔ Shadow PM · ERROR", "🚨 运行异常", "Basso"),
+}
 AI_BLACKLIST = (
     "好的，收到！", "非常理解您的心情", "非常理解您的焦虑", "综上所述", "总而言之", "请您放心",
     "您完全放心", "如有任何问题请随时联系我", "让我们携手推进", "感谢您的理解与支持", "作为一名项目经理",
@@ -642,7 +648,8 @@ def write_clipboard(text):
 def notify_macos(level, body, subtitle=""):
     if sys.platform != "darwin":
         return
-    sound = {"GREEN": "", "YELLOW": "Pop", "RED": "Sosumi", "ERROR": "Basso"}[level]
+    title, badge, sound = NOTIFY_STYLES[level]
+    full_subtitle = f"{badge}｜{subtitle}" if subtitle else badge
     script = """on run argv
         if item 4 of argv is "" then
             display notification (item 1 of argv) with title (item 2 of argv) subtitle (item 3 of argv)
@@ -651,7 +658,7 @@ def notify_macos(level, body, subtitle=""):
         end if
     end run"""
     try:
-        subprocess.run(["osascript", "-e", script, "--", body, "Shadow PM " + level, subtitle, sound],
+        subprocess.run(["osascript", "-e", script, "--", body, title, full_subtitle, sound],
                        check=True, capture_output=True)
     except (OSError, subprocess.SubprocessError):
         raise ShadowPMError("Shadow PM 桌面通知发送失败", 5) from None

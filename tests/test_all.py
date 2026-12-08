@@ -658,12 +658,20 @@ class Transport(unittest.TestCase):
 
     def test_macos_notifications_use_argv_and_expected_sounds(self):
         body = '客户 "引号"\nend run\n--用户内容'
+        expected = {
+            "GREEN": ("🟢 Shadow PM · GREEN", "🟩 安全放行", ""),
+            "YELLOW": ("🟡 Shadow PM · YELLOW", "🟨 避坑预警", "Pop"),
+            "RED": ("🔴 Shadow PM · RED", "🟥 红灯熔断", "Sosumi"),
+            "ERROR": ("⛔ Shadow PM · ERROR", "🚨 运行异常", "Basso"),
+        }
         with patch.object(mp.sys, "platform", "darwin"), patch.object(mp.subprocess, "run") as run:
-            for level, sound in (("GREEN", ""), ("YELLOW", "Pop"), ("RED", "Sosumi"), ("ERROR", "Basso")):
+            for level, (title, badge, sound) in expected.items():
                 mp.notify_macos(level, body, "事实")
                 args = run.call_args.args[0]
                 self.assertNotIn(body, args[2])
-                self.assertEqual(args[3:], ["--", body, "Shadow PM " + level, "事实", sound])
+                self.assertEqual(args[3:], ["--", body, title, f"{badge}｜事实", sound])
+                mp.notify_macos(level, body)
+                self.assertEqual(run.call_args.args[0][3:], ["--", body, title, badge, sound])
 
 
 class Compliance(unittest.TestCase):
