@@ -53,3 +53,40 @@ python3 scripts/mouthpiece.py --check
   python3 -m unittest discover -s tests -p "test_*.py" -v
   python3 tests/eval_v1.py --mode live
   ```
+
+## 5. Phase 2：零打扰被动汇总、飞书单人群推送与下班熔断（V1.5）
+
+1. **配置飞书单人群 Webhook（推荐）或离线 Markdown 兜底**：
+   - 在飞书建一个**只有你自己的单人群** → 群设置 → 群机器人 → 添加自定义机器人 → 开启「签名校验」→ 将 `Webhook 地址` 与 `密钥` 写入 `.env` 的 `FEISHU_WEBHOOK_URL` 和 `FEISHU_WEBHOOK_SECRET`。
+   - 若公司限制自定义机器人，**留空 `FEISHU_WEBHOOK_URL`**（或运行时加 `--local`），脚本会自动将三视角摘要写入 `logs/digests/YYYY-MM-DD-<slot>.md` 并触发 macOS 桌面提醒。
+   - **架构红线**：`digest_push.py` 仅向个人单人群或本地文件推送，**绝不配置或调用任何大群公开催办 Webhook**。
+2. **可选维护 `kb/private/actions.md`**（记录未闭环行动项与截止日期，超期项自动生成温和私聊提醒草稿附在内部视角尾部，供宿主按需私发）。
+3. **验证与手动试跑**：
+   ```bash
+   python3 scripts/digest_push.py --check
+   python3 scripts/digest_push.py --slot morning --dry-run
+   python3 scripts/digest_push.py --slot evening --local
+   ```
+4. **配置 `crontab` 定时推送**（先执行 `mkdir -p logs` 确保日志目录存在，再 `crontab -e` 加入以下 3 行，替换仓库路径）：
+   ```cron
+   LANG=en_US.UTF-8
+   52 8 * * 1-5 cd /path/to/ShadowPM && mkdir -p logs && /usr/bin/env python3 scripts/digest_push.py --slot morning >> logs/cron.log 2>&1
+   45 17 * * 1-5 cd /path/to/ShadowPM && mkdir -p logs && /usr/bin/env python3 scripts/digest_push.py --slot evening >> logs/cron.log 2>&1
+   ```
+5. **下班物理熔断（默认 `21:00–08:30`）**：
+   - 非核弹级事件自动静默追加到 `logs/morning_inbox.md`，不打扰睡眠；次晨 `08:52` 早报成功送达后自动带出并清空。
+   - 仅当命中三条核弹白名单（商业违约/超 `AUTH_COST_LIMIT_RMB` 成本越界、产线停线/样机起火冒烟/独供断产、核心骨干停项罢工；已排除「冒烟测试 / smoke test」负样本）时立即穿透推送。
+
+## 6. Phase 3：跨栈 Bug 定界与变更冲击波雷达（V2.0）
+
+1. **跨栈 Bug 退回门禁与预归因（零新增配置，直接复用 Phase 1 快捷键）**：
+   - 将 [kb/public/icd_template.md](../../kb/public/icd_template.md) 复制为 `kb/private/04-icd.md` 并填入真实接口与故障特征；
+   - 遇到模糊客诉直接 `Cmd+C → Option+R` 自动生成温和退回补充模板；遇到带日志报错自动输出跨栈置信度区间与 10 分钟三方直连议程卡。
+2. **变更冲击波雷达（ECN / 代码 PR / 算法基线）**：
+   - 复制 [kb/public/module_deps.example.md](../../kb/public/module_deps.example.md) 为 `kb/private/module_deps.md`；
+   - 接入代码 PR Diff、算法基线变更或 `kb/private/changes/` 下的 ECN 文档，自动输出 **≤ 150 字《变更影响确认卡》** 并收敛至 2–4 位需确认接口人：
+   ```bash
+   python3 scripts/change_radar.py --check
+   gh pr diff 42 | python3 scripts/change_radar.py --stdin --dry-run
+   python3 scripts/change_radar.py kb/private/changes/ecn-01.md
+   ```
