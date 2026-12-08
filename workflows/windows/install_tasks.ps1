@@ -194,7 +194,6 @@ function Register-SchtasksTask {
     # 回退路径：schtasks 的 /TR 只认一层引号，硬塞带重定向的复杂命令行极易被拆错。
     # 于是先落地一个 .cmd 包装脚本到 logs\（该目录已被 .gitignore 忽略），
     # 任务只启动这个包装脚本，引号问题集中在一处解决。
-    # 注意编码：cmd.exe 按系统代码页读 .cmd，所以这里用 Default（ANSI）而不是 UTF-8。
     $wrapperDir = Join-Path $Root 'logs'
     if (-not (Test-Path -LiteralPath $wrapperDir)) {
         New-Item -ItemType Directory -Path $wrapperDir -Force | Out-Null
@@ -206,7 +205,13 @@ function Register-SchtasksTask {
         ('cd /d ' + (Quote-Arg $Root)),
         $CommandLine
     )
-    Set-Content -LiteralPath $wrapperPath -Value $lines -Encoding Default
+    # 注意编码：cmd.exe 按系统代码页读 .cmd，不能写成 UTF-8；
+    # Windows PowerShell 用 Default（ANSI），PowerShell 7 去掉了该值，退回 OEM。
+    try {
+        Set-Content -LiteralPath $wrapperPath -Value $lines -Encoding Default -ErrorAction Stop
+    } catch {
+        Set-Content -LiteralPath $wrapperPath -Value $lines -Encoding OEM -ErrorAction Stop
+    }
 
     if ($TriggerKind -eq 'Logon') {
         $arguments = @('/Create', '/TN', $Name, '/TR', $wrapperPath, '/SC', 'ONLOGON', '/RL', 'LIMITED', '/F')

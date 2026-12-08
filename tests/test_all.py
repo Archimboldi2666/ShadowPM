@@ -4078,11 +4078,9 @@ def make_safe_node(parent: Path) -> str:
     bin_dir = parent / "_safe_bin"
     bin_dir.mkdir(mode=0o755, exist_ok=True)
     if os.name == "nt":
-        # Windows 上 Popen 不能直接执行带 shebang 的脚本，改用真实解释器副本，
-        # 文件名必须是 node.exe 才能被 CreateProcess 接受。
-        wrapper = bin_dir / "node.exe"
-        shutil.copyfile(sys.executable, wrapper)
-        return str(wrapper)
+        # Windows 上 Popen 不能执行带 shebang 的脚本；而复制 python.exe 会同时
+        # 丢掉同目录的 python3xx.dll 与 Lib/，子进程根本起不来。直接复用真实解释器。
+        return sys.executable
     wrapper = bin_dir / "node"
     wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
     wrapper.chmod(0o755)
