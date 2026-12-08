@@ -764,6 +764,7 @@ def report_cli_error(exc, args, cfg):
 
 
 def main(argv=None, repo_root=ROOT):
+    mouthpiece.configure_stdio()
     parser = argparse.ArgumentParser(description=__doc__)
     add_common_args(parser)
     parser.add_argument("--slot", choices=("morning", "evening", "event"))

@@ -2605,6 +2605,7 @@ def stdin_event():
 
 
 def main(argv=None, repo_root=ROOT):
+    mouthpiece.configure_stdio()
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="离线检查配置")

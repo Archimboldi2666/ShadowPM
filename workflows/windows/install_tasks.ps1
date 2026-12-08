@@ -85,10 +85,9 @@ function Resolve-PythonExe {
     }
     $launcher = Get-Command -Name 'py.exe' -ErrorAction SilentlyContinue
     if ($null -ne $launcher) {
-        $resolved = @(& $launcher.Source '-3' '-c' 'import sys; print(sys.executable)' 2>$null) |
-            Select-Object -First 1
-        if ($LASTEXITCODE -eq 0 -and $resolved -and (Test-Path -LiteralPath $resolved)) {
-            return $resolved
+        $resolved = @(& $launcher.Source '-3' '-c' 'import sys; print(sys.executable)' 2>$null)
+        if ($LASTEXITCODE -eq 0 -and $resolved.Count -gt 0 -and (Test-Path -LiteralPath $resolved[0])) {
+            return $resolved[0]
         }
     }
     $python = Get-Command -Name 'python.exe' -ErrorAction SilentlyContinue

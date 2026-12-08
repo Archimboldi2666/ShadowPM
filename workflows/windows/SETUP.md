@@ -207,7 +207,7 @@ py -3 scripts\digest_push.py --check
 
 ## 9. 常见问题
 
-1. **中文输出乱码**：`mouthpiece.py` 在 Windows 上已把 `stdout` / `stderr` 重配置为 UTF-8，直接跑不会乱。`feishu_bot.py` / `digest_push.py` 没有内置这一步，手工跑之前先 `$env:PYTHONUTF8=1`；任务计划里已经用 `-X utf8` 启动，日志文件按 UTF-8 落盘，用 VS Code 打开（或新版记事本）即可正常显示。
+1. **中文输出乱码**：`mouthpiece.py` / `feishu_bot.py` / `digest_push.py` 三个入口在 Windows 上都会把 `stdout` / `stderr` 重配置为 UTF-8，直接跑不会乱。任务计划里另外用 `-X utf8` 启动，日志文件按 UTF-8 落盘，用 VS Code 打开（或新版记事本）即可正常显示。若你把输出重定向进管道再交给别的工具，仍需给那个工具设 `PYTHONUTF8=1`。
 2. **只响提示音、没有弹窗**：组策略或 Server 版禁用 WinRT 通知时，toast 是「尽力而为」——提示音照响、剪贴板照写、业务不中断。先看「设置 → 系统 → 通知」里是否允许桌面通知；不要为此改注册表或关防火墙。
 3. **`node` 不在 PATH**：`FEISHU_API_SKILL_DIR` 这条桥接**不会静默退化**。只要配了 `FEISHU_API_SKILL_DIR` 而 PATH 里找不到 `node`，读取飞书文档就会直接报「请安装 Node.js 并加入 PATH」。两条路选一条：装上 Node.js 并加进 PATH；或者把 `.env` 里的 `FEISHU_API_SKILL_DIR` 注释掉，退回内置纯标准库 REST 只读客户端（功能少一些，但零依赖）。
 4. **快捷键没反应**：先看托盘里有没有 AutoHotkey 图标（脚本没在跑就不会有热键）；`.lnk` 方案则确认快捷方式在开始菜单或桌面，且属性里快捷键没被别的软件占用。杀毒软件拦截 `.ahk` 也是常见原因。
@@ -219,7 +219,7 @@ py -3 scripts\digest_push.py --check
 | 场景 | 命令 |
 | :--- | :--- |
 | 体检 | `py -3 scripts\mouthpiece.py --check` |
-| 干跑嘴替 | `... \| py -3 scripts\mouthpiece.py --stdin --dry-run` |
+| 干跑嘴替 | 见第 4 章末尾的 `--stdin --dry-run` 示例 |
 | 注册常驻 | `powershell -NoProfile -ExecutionPolicy Bypass -File workflows\windows\install_tasks.ps1` |
 | 看任务 | `Get-ScheduledTask -TaskName "ShadowPM Feishu Bot" \| Get-ScheduledTaskInfo` |
 | 立即跑 | `Start-ScheduledTask -TaskName "ShadowPM Feishu Bot"` |
