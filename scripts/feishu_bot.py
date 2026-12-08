@@ -1066,7 +1066,7 @@ def sync_document(arg, cfg, repo_root, client, open_id):
     except OSError:
         raise FeishuContextError("知识库写入失败，请检查目录权限及符号链接") from None
     return card_result("🟢 知识库同步完成 (GREEN)",
-                       f"`{mouthpiece.SYNCED_KB / filename}`\n\n{auth_mode} · 已同步 {len(content)} 字符\n\n"
+                       f"`{mouthpiece.SYNCED_KB.as_posix()}/{filename}`\n\n{auth_mode} · 已同步 {len(content)} 字符\n\n"
                        + kb_status(kb_inventory(repo_root, cfg)))
 
 

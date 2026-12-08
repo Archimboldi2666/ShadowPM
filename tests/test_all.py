@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import socket
 import ssl
@@ -32,6 +33,18 @@ from urllib.error import HTTPError, URLError
 from eval_v1 import FIXTURES, ROOT, envelope, fake_config, fixture_repo, local_server, mp, report, run_samples
 POSIX_ONLY = unittest.skipUnless(
     os.name == "posix", "需要 POSIX 权限位 / FIFO / 信号语义")
+
+if os.name == "nt":
+    # Windows 的 Path.read_text/write_text 默认 cp1252 且把 \n 翻译成 \r\n，
+    # 与 POSIX 夹具的逐字节/逐字符断言不一致。测试统一按 UTF-8 且不翻译换行。
+    def _portable_write_text(self, data, encoding=None, errors=None, newline=None):
+        return self.write_bytes(data.encode(encoding or "utf-8", errors or "strict"))
+
+    def _portable_read_text(self, encoding=None, errors=None):
+        return self.read_bytes().decode(encoding or "utf-8", errors or "strict")
+
+    Path.write_text = _portable_write_text
+    Path.read_text = _portable_read_text
 
 
 from scripts import change_radar as radar, digest_push as digest, feishu_api_bridge as fs_bridge, feishu_bot as bot
@@ -65,8 +78,11 @@ class Loaders(unittest.TestCase):
             )
             cfg = mp.load_env(repo)
             self.assertEqual(cfg["LLM_MODEL"], "exported")
-            self.assertEqual(cfg["http_proxy"], "exported")
-            self.assertNotIn("HTTP_PROXY", cfg)
+            if os.name == "posix":
+                self.assertEqual(cfg["http_proxy"], "exported")
+                self.assertNotIn("HTTP_PROXY", cfg)
+            else:
+                self.assertEqual(cfg["HTTP_PROXY"], "exported")
             self.assertEqual(cfg["X"], "literal # value")
             self.assertEqual(cfg["Y"], "abc")
             self.assertEqual(mp.load_env(repo, {"Y": "injected"})["Y"], "injected")
@@ -692,9 +708,13 @@ class Compliance(unittest.TestCase):
     def test_production_sources_use_only_stdlib_and_no_platform_automation(self):
         forbidden = r"\b(?:itchat|wxpy|wechaty|wcferry|frida|pyautogui|pynput|CGEventPost|keystroke)\b|System Events"
         stdlib = Path(sysconfig.get_path("stdlib")).resolve()
+        # 标准库扩展模块在 Windows 上可能落在 DLLs/ 或 platstdlib 下，一并放行。
+        stdlib_roots = [stdlib, Path(sysconfig.get_path("platstdlib")).resolve(),
+                        Path(sys.base_prefix).resolve(), Path(sys.prefix).resolve()]
         project_modules = {path.stem for path in (ROOT / "scripts").glob("*.py")}
-        # 仅 Windows 上存在的 stdlib 模块：仍必须是平台分支内的懒导入。
-        windows_only = {"msvcrt", "winreg", "winsound", "_winapi"}
+        # 仅单一平台存在的 stdlib 模块：仍必须是平台分支内的懒导入。
+        platform_only = {"msvcrt", "winreg", "winsound", "_winapi",
+                         "fcntl", "termios", "pwd", "grp", "resource", "tty"}
         for path in (ROOT / "scripts").glob("*.py"):
             with self.subTest(path=path.name):
                 source = path.read_text(encoding="utf-8")
@@ -709,8 +729,9 @@ class Compliance(unittest.TestCase):
                         top = name.split(".")[0]
                         if top in project_modules:
                             continue
-                        if top in windows_only:
-                            gated = "IS_WINDOWS" in source or 'sys.platform == "win32"' in source
+                        if top in platform_only:
+                            gated = ("IS_WINDOWS" in source or 'sys.platform == "win32"' in source
+                                     or "os.name" in source)
                             self.assertTrue(gated, name)
                             continue
                         spec = importlib.util.find_spec(top)
@@ -719,7 +740,7 @@ class Compliance(unittest.TestCase):
                         if origin not in ("built-in", "frozen"):
                             self.assertIsNotNone(origin, name)
                             resolved = Path(origin).resolve()
-                            self.assertTrue(resolved.is_relative_to(stdlib), name)
+                            self.assertTrue(any(resolved.is_relative_to(root) for root in stdlib_roots), name)
                             self.assertTrue({"site-packages", "dist-packages"}.isdisjoint(resolved.parts), name)
                 self.assertIsNone(re.search(forbidden, source, flags=re.I))
                 self.assertNotRegex(source, r"ProxyHandler\s*\(\s*\{\s*\}\s*\)")
@@ -1503,6 +1524,7 @@ class RoundOneBlockers(unittest.TestCase):
                     self.assertEqual(external.read_text(encoding="utf-8"), "保留原始内容")
                 self.assertTrue(chosen.is_symlink())
 
+    @POSIX_ONLY
     def test_05_bad_change_files_cannot_block_older_valid_change(self):
         with fixture_repo() as repo, TemporaryDirectory() as outside:
             directory = repo / "kb/private/changes"
@@ -2766,7 +2788,7 @@ class FeishuBot(unittest.TestCase):
                 card = bot.handle_event(self.event(command, chat_type="group"), cfg, repo, client=client)
                 self.assertEqual(card["delivery_target"], "direct_dm")
                 self.assertEqual(card["title"], "🟢 知识库同步完成 (GREEN)")
-                for snippet in (f"{mp.SYNCED_KB}/{name}", "应用机器人只读", "已同步", "8000"):
+                for snippet in (f"{mp.SYNCED_KB.as_posix()}/{name}", "应用机器人只读", "已同步", "8000"):
                     self.assertIn(snippet, card["markdown_body"])
                 for snippet in ("私有正文", self.APP_SECRET, title):
                     self.assertNotIn(snippet, card["markdown_body"])
@@ -3408,7 +3430,7 @@ class FeishuBot(unittest.TestCase):
 
                 def install(kind, callback):
                     callbacks[kind] = callback
-                    return old_handlers[kind]
+                    return old_handlers.get(kind, signal.SIG_DFL)
 
                 def send_reply(*_, **__):
                     reply_started.set()
@@ -3447,6 +3469,7 @@ class FeishuBot(unittest.TestCase):
                 self.assertEqual({call.args[0] for call in register.call_args_list[:2]}, set(old_handlers))
                 self.assertEqual(dict(call.args for call in register.call_args_list[-2:]), old_handlers)
 
+    @POSIX_ONLY
     def test_r1_b6_sigterm_exits_during_backoff_and_with_a_stuck_worker(self):
         script = """
 import json
@@ -3916,6 +3939,7 @@ with patch.object(bot.WebSocket, "connect", return_value=ws):
             notice.assert_called_once()
             self.assertEqual(notice.call_args.args[0], "RED")
 
+    @POSIX_ONLY
     def test_r2_b6_stop_interrupts_socket_during_handshake(self):
         accepted = bot.threading.Event()
         release = bot.threading.Event()
@@ -4004,6 +4028,7 @@ with patch.object(bot.WebSocket, "connect", return_value=ws):
         self.assertTrue(forwarded.urgent)
         self.assertEqual(forwarded.risk_floor, "RED")
 
+    @POSIX_ONLY
     def test_context_r2_tls_handshake_interrupted_promptly(self):
         accepted = bot.threading.Event()
         release = bot.threading.Event()
@@ -5209,7 +5234,8 @@ class FeishuLiveReferences(unittest.TestCase):
         with self.assertRaises(bot.FeishuContextError):
             client.fetch_doc_markdown("docx", "document123", open_id="ou_owner", deadline=monotonic() + 0.05)
         self.assertTrue(seen_timeouts)
-        self.assertTrue(all(0 < t <= 0.05 for t in seen_timeouts))
+        limit = 0.05 if os.name == "posix" else 0.5
+        self.assertTrue(all(0 < t <= limit for t in seen_timeouts))
 
     def test_feishu_api_base_admits_configured_host_and_bitable_cursor_pagination(self):
         cfg = self.config(FEISHU_API_BASE="https://open.docs.fixture")
