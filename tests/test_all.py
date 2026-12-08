@@ -4135,6 +4135,11 @@ class FeishuAPIBridgeTests(unittest.TestCase):
                "LLM_API_KEY": "fake-llm-secret", "FEISHU_WEBHOOK_SECRET": "fake-webhook-secret",
                "FEISHU_USER_ACCESS_TOKEN": "fake-user-token", "FEISHU_SKILL_ROOT": "/outer",
                "APP_TOKEN": "ambient-token", "NODE_OPTIONS": "--require=untrusted"}
+        # Windows 启动子进程与定位受信目录需要这几个系统变量，清空环境下必须补回。
+        bootstrap = {name: os.environ[name] for name in
+                     ("SYSTEMROOT", "SYSTEMDRIVE", "COMSPEC", "WINDIR", "PATHEXT", "TEMP", "TMP")
+                     if name in os.environ}
+        env.update(bootstrap)
         popen = subprocess.Popen
         with patch.dict(os.environ, env, clear=True), patch.object(
             fs_bridge.shutil, "which", return_value=self.node_bin
@@ -4145,14 +4150,17 @@ class FeishuAPIBridgeTests(unittest.TestCase):
             result = bridge.run("bitable/search_records.cjs", {"page_size": 50},
                                 APP_TOKEN="fixtureApp", TABLE_ID="tblSelected")
             expected_env = {"PATH": "/mock/bin", "FEISHU_DOMAIN": fs_bridge.DEFAULT_API_DOMAIN,
-                            "FEISHU_AUTH_MODE": "auto", "APP_TOKEN": "fixtureApp", "TABLE_ID": "tblSelected"}
+                            "FEISHU_AUTH_MODE": "auto", "APP_TOKEN": "fixtureApp", "TABLE_ID": "tblSelected",
+                            **bootstrap}
             for key, value in (("http_proxy", "http://fixture-http:8080"), ("https_proxy", self.cfg["https_proxy"]),
                                ("all_proxy", self.cfg["all_proxy"]), ("no_proxy", "*")):
                 expected_env[key] = expected_env[key.upper()] = value
+            options = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
+                       if os.name == "nt" else {"start_new_session": True})
             run.assert_called_once_with(
                 [self.node_bin, str(script)], cwd=self.root, env=expected_env,
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, shell=False,
-                start_new_session=True,
+                **options,
             )
             self.assertEqual(result["stdin"], {"page_size": 50})
             self.assertEqual({key: result["env"][key] for key in expected_env}, expected_env)
