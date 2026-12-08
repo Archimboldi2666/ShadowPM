@@ -25,8 +25,8 @@ prompts/*.local.md
 # 3. 本地脱敏映射字典（含真实客户名/项目代号，严禁入仓）
 *redaction_map*
 *redaction_rules*
-!*redaction_map*.example*
-!*redaction_rules*.example*
+!kb/public/redaction_map.example.json
+!kb/public/redaction_rules.example.json
 !tests/fixtures/sample_redaction_map.json
 config/private/
 config/*.local.*

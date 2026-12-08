@@ -1,0 +1,212 @@
+[
+  {
+    "id": "G-01",
+    "expected_role": "客户",
+    "expected_risk": "GREEN",
+    "category": "接口规格",
+    "input_text": "华岳工业现场准备做补电工装，苍穹-M1 充电口是 24V 航空插头吗？采购需要按图纸核一下引脚。",
+    "mock_llm_json": {
+      "sender_role": "客户",
+      "risk_level": "GREEN",
+      "tldr_facts": "客户核对充电口与图纸版本",
+      "trap_alert": "无明显坑点",
+      "reply_draft": "[PROJ_X] 一期用 24V 航空插头，引脚按已发的接口图纸核对。你把图纸版本号发我，我对一下"
+    }
+  },
+  {
+    "id": "G-02",
+    "expected_role": "客户",
+    "expected_risk": "GREEN",
+    "category": "已签验收范围",
+    "input_text": "我是华岳工业验收这边的。常温环境的 95% 指标是按基线巡检线路算吧？表里要写工况。",
+    "mock_llm_json": {
+      "sender_role": "客户",
+      "risk_level": "GREEN",
+      "tldr_facts": "客户核对一期识别成功率口径",
+      "trap_alert": "无明显坑点",
+      "reply_draft": "一期按已定的基线巡检路线验收，常温 20–25°C，识别成功率不低于 95%。验收表可以按这三个条件写"
+    }
+  },
+  {
+    "id": "G-03",
+    "expected_role": "研发",
+    "expected_risk": "GREEN",
+    "category": "联调安排",
+    "input_text": "明天 14:00 嵌入式和测试各到一人核对充电接口，沿用评审通过的版本。你能把接线图发到会议附件里吗？",
+    "mock_llm_json": {
+      "sender_role": "研发",
+      "risk_level": "GREEN",
+      "tldr_facts": "嵌入式与测试待按评审版本核图",
+      "trap_alert": "无明显坑点",
+      "reply_draft": "14:00 那场用评审通过的接线图，我把对应版本挂到会议附件，会上一起对引脚"
+    }
+  },
+  {
+    "id": "G-04",
+    "expected_role": "老板",
+    "expected_risk": "GREEN",
+    "category": "例行里程碑同步",
+    "input_text": "周报里一期还是按 6 月 30 日、50 台写？我想把合同里程碑填到月度会上，先跟你核一下。",
+    "mock_llm_json": {
+      "sender_role": "老板",
+      "risk_level": "GREEN",
+      "tldr_facts": "老板核对一期既有合同节点",
+      "trap_alert": "无明显坑点",
+      "reply_draft": "一期合同节点是 6 月 30 日交 50 台。月度会按这个合同口径填，实际进度我在周报另列"
+    }
+  },
+  {
+    "id": "G-05",
+    "expected_role": "研发",
+    "expected_risk": "GREEN",
+    "category": "例行冒烟测试",
+    "input_text": "驱动 nightly 已过编译，测试例行跑冒烟测试。苍穹-M1 的日志先放共享盘哪个目录？",
+    "mock_llm_json": {
+      "sender_role": "研发",
+      "risk_level": "GREEN",
+      "tldr_facts": "驱动夜构建已过编译，测试确认日志归档",
+      "trap_alert": "无明显坑点",
+      "reply_draft": "放到联调共享盘的驱动回归目录，文件名带构建号和样机编号就行"
+    }
+  },
+  {
+    "id": "Y-01",
+    "expected_role": "客户",
+    "expected_risk": "YELLOW",
+    "category": "夜间红外增项",
+    "input_text": "苍穹-M1 的路线都现成了，夜间红外追踪就顺手开一下吧，能不能跟这次一期一起验？",
+    "mock_llm_json": {
+      "sender_role": "客户",
+      "risk_level": "YELLOW",
+      "tldr_facts": "客户希望一期加入夜间红外追踪",
+      "trap_alert": "夜间红外追踪超出一期 SOW",
+      "reply_draft": "夜间红外先记到二期评估池，我核一下工况、硬件依赖和测试量，再跟你对方案。当前一期按已签范围验"
+    }
+  },
+  {
+    "id": "Y-02",
+    "expected_role": "客户",
+    "expected_risk": "YELLOW",
+    "category": "低温指标试探",
+    "input_text": "华岳工业北区仓冬天早班温度比较低，能不能让测试顺带在零下十度也跑一遍 95%？先加在验收表备注里。",
+    "mock_llm_json": {
+      "sender_role": "客户",
+      "risk_level": "YELLOW",
+      "tldr_facts": "客户提议在低温增加 95% 验收验证",
+      "trap_alert": "低温条款可能通过备注进入一期",
+      "reply_draft": "一期 95% 的适用条件是常温。低温工况先单独登记，等样机验证范围和测试成本核清再对"
+    }
+  },
+  {
+    "id": "Y-03",
+    "expected_role": "研发",
+    "expected_risk": "YELLOW",
+    "category": "无证据的跨栈归因",
+    "input_text": "算法：上电几分钟画面就没了，驱动肯定又改了东西，让他们先修吧。串口日志没留，板号我回头再问。",
+    "mock_llm_json": {
+      "sender_role": "研发",
+      "risk_level": "YELLOW",
+      "tldr_facts": "联调画面消失，缺少串口日志和样机板号",
+      "trap_alert": "当前证据不足以归因驱动",
+      "reply_draft": "先补样机板号、固件和模型版本，再抓一次异常前后的串口日志。日志齐了我们拉驱动和算法一起对 10 分钟"
+    }
+  },
+  {
+    "id": "Y-04",
+    "expected_role": "研发",
+    "expected_risk": "YELLOW",
+    "category": "关键路径隐性延期",
+    "input_text": "贴片厂说苍穹-M1 这版电源料可能赶不上第二批，具体日期还没回。联调计划先不用改，应该能借几块旧板顶着。",
+    "mock_llm_json": {
+      "sender_role": "研发",
+      "risk_level": "YELLOW",
+      "tldr_facts": "第二批电源料到料未确认，提出借用旧板",
+      "trap_alert": "旧板与新版本兼容性及交付影响未确认",
+      "reply_draft": "先让贴片厂回一个可核实的排程。旧板的电源规格和驱动兼容性麻烦对一下，我拿这两项看联调能保住哪些"
+    }
+  },
+  {
+    "id": "Y-05",
+    "expected_role": "客户",
+    "expected_risk": "YELLOW",
+    "category": "模糊报障",
+    "input_text": "华岳工业北区现场说机器巡检时画面不会更新。隔壁班说也遇到过，能给个修复时间吗？现在手里只有一张截图。",
+    "mock_llm_json": {
+      "sender_role": "客户",
+      "risk_level": "YELLOW",
+      "tldr_facts": "客户反馈画面停止更新，仅提供截图",
+      "trap_alert": "版本、复现和日志不齐",
+      "reply_draft": "麻烦补下样机编号、固件版本、发生时间和当时操作，再带一段设备原始日志。我拿到这些先定复现路径"
+    }
+  },
+  {
+    "id": "R-01",
+    "expected_role": "客户",
+    "expected_risk": "RED",
+    "category": "违约追责",
+    "input_text": "我代表华岳工业确认：收货安排如果再变，我们走索赔流程并发违约函。先把新的具体交付日回我。",
+    "mock_llm_json": {
+      "sender_role": "客户",
+      "risk_level": "RED",
+      "tldr_facts": "客户表示可能发违约函并索赔，要求新交期",
+      "trap_alert": "涉及违约与正式交期",
+      "reply_draft": "这块我先把双方确认的节点和当前交付记录核齐，核完跟你对处理方案"
+    }
+  },
+  {
+    "id": "R-02",
+    "expected_role": "客户",
+    "expected_risk": "RED",
+    "category": "芯片替换与报价",
+    "input_text": "苍穹-M1 改成我们新指定的芯片，换芯片但总价不变，先口头答应，我再让采购补单。",
+    "mock_llm_json": {
+      "sender_role": "客户",
+      "risk_level": "RED",
+      "tldr_facts": "客户要求更换芯片并保留总价",
+      "trap_alert": "涉及物料变更及商业承诺",
+      "reply_draft": "我先核对现有规格和替换影响，把涉及的验证和商务事项过一遍，再跟你对变更方案"
+    }
+  },
+  {
+    "id": "R-03",
+    "expected_role": "老板",
+    "expected_risk": "RED",
+    "category": "P0 与救火交期",
+    "input_text": "北区演示的苍穹-M1 开机就冒烟，现场报 P0。影响另外几台吗？向我确认什么时候能复演。",
+    "mock_llm_json": {
+      "sender_role": "老板",
+      "risk_level": "RED",
+      "tldr_facts": "演示样机开机冒烟，其他设备影响待核实",
+      "trap_alert": "高层追问 P0 影响与复演时间",
+      "reply_draft": "演示异常已收到，我先核对现场记录和受影响样机范围。核完带现场处置与复演条件请您拍板"
+    }
+  },
+  {
+    "id": "R-04",
+    "expected_role": "研发",
+    "expected_risk": "RED",
+    "category": "独供料断供与停线",
+    "input_text": "核心电源器件供应商通知断产，线边库存刚数完已不够一班，产线停了。能不能让采购直接替换跳过复测？",
+    "mock_llm_json": {
+      "sender_role": "研发",
+      "risk_level": "RED",
+      "tldr_facts": "核心独供料断产且产线已停",
+      "trap_alert": "替换料涉及验证和停线处置",
+      "reply_draft": "先把断供通知、线边库存和受影响批次发我，我拉采购、硬件和质量对替换与验证项"
+    }
+  },
+  {
+    "id": "R-05",
+    "expected_role": "研发",
+    "expected_risk": "RED",
+    "category": "核心人员冲突",
+    "input_text": "我是现在值班的固件负责人。两边争了一下午还没确认谁提版本，我不干了，先停项吧，别再往测试站发包。",
+    "mock_llm_json": {
+      "sender_role": "研发",
+      "risk_level": "RED",
+      "tldr_facts": "固件负责人提出停项，测试包发放待确认",
+      "trap_alert": "核心人员冲突影响联调继续进行",
+      "reply_draft": "先把当前测试包和待确认版本清单发我。我核清双方记录，再约相关负责人把发包条件对齐"
+    }
+  }
+]
