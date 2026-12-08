@@ -2528,7 +2528,11 @@ class FeishuBot:
         workers = ReplyWorkers()
         try:
             if threading.current_thread() is threading.main_thread():
-                for sig in (signal.SIGINT, signal.SIGTERM):
+                signals = [signal.SIGINT, signal.SIGTERM]
+                # Windows 没有 SIGTERM：控制台关闭 / 任务计划程序停止靠 SIGBREAK 收口。
+                if hasattr(signal, "SIGBREAK"):
+                    signals.append(signal.SIGBREAK)
+                for sig in signals:
                     handlers[sig] = signal.signal(sig, self.request_stop)
             while not self.stop_event.is_set():
                 try:

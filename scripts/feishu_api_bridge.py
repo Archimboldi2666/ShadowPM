@@ -10,14 +10,17 @@ import json
 import os
 from pathlib import Path
 import re
-import selectors
 import shutil
 import signal
 import stat
 import subprocess
-from threading import Lock
+from threading import Event, Lock, Thread
 from time import monotonic
 from urllib.parse import urlsplit
+
+IS_WINDOWS = os.name == "nt"
+REPARSE_POINT = 0x400
+O_BINARY = getattr(os, "O_BINARY", 0)
 
 if __package__:
     from .mouthpiece import ShadowPMError, credential_masker, proxy_config, reject_duplicate_keys
@@ -42,7 +45,12 @@ SCRIPT_ENV = {
     "sheet/read_range.cjs": {"SPREADSHEET_TOKEN", "RANGE", "VALUE_RENDER"},
     "board/list_nodes.cjs": {"WHITEBOARD_ID"},
 }
-SYSTEM_ENV = ("PATH", "HOME", "LANG", "LC_ALL")
+# Node.js 在 Windows 上初始化 DNS/TLS/Crypto 需要这些系统变量，缺一即启动失败。
+SYSTEM_ENV = ("PATH", "HOME", "LANG", "LC_ALL",
+              "SYSTEMROOT", "SYSTEMDRIVE", "COMSPEC", "PATHEXT", "WINDIR",
+              "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP",
+              "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
+              "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE")
 PROXY_NAMES = ("http_proxy", "https_proxy", "all_proxy", "no_proxy")
 PROXY_ERROR = ("飞书技能无法遵循当前代理设置。若有意直连，请将飞书域名加入 NO_PROXY；"
                "否则请升级技能传输层，或取消 FEISHU_API_SKILL_DIR 以使用内置 Python REST 客户端")
@@ -289,7 +297,18 @@ def mask_json_strings(value, mask):
     return value
 
 
+def _reparse(info):
+    """True when metadata describes a Windows reparse point (symlink / junction / mount)."""
+    return bool(getattr(info, "st_file_attributes", 0) & REPARSE_POINT)
+
+
 def protected(info, kind, *, ancestor=False):
+    if IS_WINDOWS:
+        # NTFS 权限位在 os.stat 里只反映只读标志，逐位比对无意义；
+        # 这里改为「类型正确 + 不是重解析点」，并在 skill_root 处追加信任目录校验。
+        if not kind(info.st_mode) or _reparse(info):
+            raise ValueError
+        return
     writable = info.st_mode & 0o022
     sticky_root = ancestor and info.st_uid == 0 and info.st_mode & stat.S_ISVTX
     if not kind(info.st_mode) or info.st_uid not in (0, os.geteuid()) or (writable and not sticky_root):
@@ -299,10 +318,28 @@ def protected(info, kind, *, ancestor=False):
 def check_ancestors(paths):
     for parent in paths:
         info = parent.lstat()
-        if stat.S_ISLNK(info.st_mode) and info.st_uid == 0:
+        if IS_WINDOWS:
+            protected(info, stat.S_ISDIR, ancestor=True)
+        elif stat.S_ISLNK(info.st_mode) and info.st_uid == 0:
             protected(parent.stat(), stat.S_ISDIR, ancestor=True)
         else:
             protected(info, stat.S_ISDIR, ancestor=True)
+
+
+def windows_trusted_location(path):
+    """Windows 版「目录必须由本用户或系统拥有」的等价校验。
+
+    用户配置目录、Program Files、ProgramData 与 Windows 目录默认由 NTFS ACL 保护，
+    其它位置（如共享盘、公开目录）一律拒绝，避免加载他人可写的 Node 脚本。
+    """
+    roots = []
+    for name in ("USERPROFILE", "LOCALAPPDATA", "APPDATA", "PROGRAMDATA",
+                 "PROGRAMFILES", "PROGRAMFILES(X86)", "WINDIR", "TEMP", "TMP"):
+        value = os.environ.get(name)
+        if value:
+            roots.append(os.path.normcase(os.path.normpath(value)))
+    target = os.path.normcase(os.path.normpath(str(path)))
+    return any(target == root or target.startswith(root + os.sep) for root in roots)
 
 
 def skill_root(raw_dir):
@@ -312,6 +349,8 @@ def skill_root(raw_dir):
     protected(path.lstat(), stat.S_ISDIR)
     resolved = path.resolve(strict=True)
     check_ancestors(set(path.parents) | set(resolved.parents))
+    if IS_WINDOWS and not windows_trusted_location(resolved):
+        raise ValueError
     return resolved
 
 
@@ -321,8 +360,11 @@ def check_skill_tree(path):
         for entry in entries:
             if entry.is_symlink():
                 raise ValueError
+            info = entry.stat(follow_symlinks=False)
+            if _reparse(info):
+                raise ValueError
             if entry.is_dir(follow_symlinks=False):
-                protected(entry.stat(follow_symlinks=False), stat.S_ISDIR)
+                protected(info, stat.S_ISDIR)
                 check_skill_tree(entry.path)
 
 
@@ -330,7 +372,9 @@ def checked_node(link):
     link = Path(link).absolute()
     if ".." in link.parts:
         raise ValueError
-    if link.lstat().st_uid not in (0, os.geteuid()):
+    if IS_WINDOWS:
+        protected(link.lstat(), stat.S_ISREG)
+    elif link.lstat().st_uid not in (0, os.geteuid()):
         raise ValueError
     binary = link.resolve(strict=True)
     check_ancestors(set(link.parents) | set(binary.parents))
@@ -347,6 +391,10 @@ def skill_file(root, path, limit):
     relative = path.relative_to(root)
     if not relative.parts or ".." in relative.parts:
         raise ValueError
+    if IS_WINDOWS:
+        with _windows_skill_file(root, relative, limit) as value:
+            yield value
+        return
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     parent = os.open(root, flags)
     try:
@@ -367,6 +415,23 @@ def skill_file(root, path, limit):
         os.close(parent)
 
 
+@contextmanager
+def _windows_skill_file(root, relative, limit):
+    anchor = Path(root)
+    for part in relative.parts[:-1]:
+        anchor = anchor / part
+        protected(anchor.lstat(), stat.S_ISDIR)
+    handle = os.fdopen(os.open(Path(anchor) / relative.name, os.O_RDONLY | O_BINARY), "rb")
+    try:
+        info = os.fstat(handle.fileno())
+        protected(info, stat.S_ISREG)
+        if info.st_size > limit:
+            raise ValueError
+        yield handle, fingerprint(info)
+    finally:
+        handle.close()
+
+
 def read_skill_bytes(handle, key, limit):
     data = handle.read(limit + 1)
     if len(data) > limit or fingerprint(os.fstat(handle.fileno())) != key:
@@ -379,6 +444,21 @@ def seconds_left(deadline):
     if remaining <= 0:
         raise ShadowPMError(TIMEOUT, 3)
     return remaining
+
+
+def terminate(child):
+    """Kill the whole invocation tree: POSIX 用进程组，Windows 用 taskkill /T。"""
+    if IS_WINDOWS:
+        try:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(child.pid)], check=False,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            child.kill()
+        return
+    try:
+        os.killpg(child.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
 
 
 def extract_skill_secrets(config, tokens):
@@ -665,9 +745,12 @@ class FeishuAPIBridge:
 
     def read_stdout(self, path, env, payload, deadline):
         seconds_left(deadline)
+        # Windows 没有 start_new_session；改用新进程组 + 无窗口，配合 taskkill /T 收树。
+        options = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
+                   if IS_WINDOWS else {"start_new_session": True})
         with subprocess.Popen([self.node_bin, str(path)], cwd=self.skill_dir, env=env,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                              shell=False, start_new_session=True) as child:
+                              shell=False, **options) as child:
             try:
                 try:
                     child.stdin.write(payload)
@@ -675,24 +758,34 @@ class FeishuAPIBridge:
                 except BrokenPipeError:
                     pass
                 output = bytearray()
-                with selectors.DefaultSelector() as selector:
-                    selector.register(child.stdout, selectors.EVENT_READ)
-                    while selector.select(seconds_left(deadline)):
-                        chunk = os.read(child.stdout.fileno(), min(65536, MAX_STDOUT_BYTES + 1 - len(output)))
-                        if not chunk:
-                            break
-                        output.extend(chunk)
-                        if len(output) > MAX_STDOUT_BYTES:
-                            raise ValueError
-                    else:
-                        raise subprocess.TimeoutExpired(child.args, RUN_TIMEOUT)
+                overflow = Event()
+
+                def pump():
+                    # Windows 的 selectors 不支持子进程管道，统一用读线程 + 字节上限实现。
+                    # os.read 只返回「当前可用」字节；BufferedReader.read(n) 会一直阻塞到读满 n。
+                    try:
+                        while True:
+                            chunk = os.read(child.stdout.fileno(), 65536)
+                            if not chunk:
+                                return
+                            output.extend(chunk)
+                            if len(output) > MAX_STDOUT_BYTES:
+                                overflow.set()
+                                return
+                    except (OSError, ValueError):
+                        return
+
+                reader = Thread(target=pump, daemon=True)
+                reader.start()
+                reader.join(seconds_left(deadline))
+                if overflow.is_set():
+                    raise ValueError
+                if reader.is_alive():
+                    raise subprocess.TimeoutExpired(child.args, RUN_TIMEOUT)
                 status = child.wait(timeout=seconds_left(deadline))
             except BaseException:
                 # The skill can spawn a token-refresh helper. Cancel the whole invocation.
-                try:
-                    os.killpg(child.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                terminate(child)
                 child.wait()
                 raise
             if status:

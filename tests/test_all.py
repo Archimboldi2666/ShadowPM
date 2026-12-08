@@ -30,6 +30,10 @@ from unittest.mock import ANY, Mock, patch
 from urllib.error import HTTPError, URLError
 
 from eval_v1 import FIXTURES, ROOT, envelope, fake_config, fixture_repo, local_server, mp, report, run_samples
+POSIX_ONLY = unittest.skipUnless(
+    os.name == "posix", "需要 POSIX 权限位 / FIFO / 信号语义")
+
+
 from scripts import change_radar as radar, digest_push as digest, feishu_api_bridge as fs_bridge, feishu_bot as bot
 
 
@@ -689,6 +693,8 @@ class Compliance(unittest.TestCase):
         forbidden = r"\b(?:itchat|wxpy|wechaty|wcferry|frida|pyautogui|pynput|CGEventPost|keystroke)\b|System Events"
         stdlib = Path(sysconfig.get_path("stdlib")).resolve()
         project_modules = {path.stem for path in (ROOT / "scripts").glob("*.py")}
+        # 仅 Windows 上存在的 stdlib 模块：仍必须是平台分支内的懒导入。
+        windows_only = {"msvcrt", "winreg", "winsound", "_winapi"}
         for path in (ROOT / "scripts").glob("*.py"):
             with self.subTest(path=path.name):
                 source = path.read_text(encoding="utf-8")
@@ -702,6 +708,10 @@ class Compliance(unittest.TestCase):
                     for name in imported:
                         top = name.split(".")[0]
                         if top in project_modules:
+                            continue
+                        if top in windows_only:
+                            gated = "IS_WINDOWS" in source or 'sys.platform == "win32"' in source
+                            self.assertTrue(gated, name)
                             continue
                         spec = importlib.util.find_spec(top)
                         self.assertIsNotNone(spec, name)
@@ -1371,7 +1381,7 @@ class RoundOneBlockers(unittest.TestCase):
                     notice.assert_called_once()
                     self.assertEqual(notice.call_args.kwargs["level"], "RED")
                     report, = (repo / "logs/digests").glob("*-emergency-*.md")
-                    self.assertEqual(stat.S_IMODE(report.stat().st_mode), 0o600)
+                    assert_private_mode(self, report)
                     self.assertIn("🔴 RED", report.read_text(encoding="utf-8"))
                     self.assertFalse((repo / digest.INBOX).exists())
 
@@ -1445,6 +1455,7 @@ class RoundOneBlockers(unittest.TestCase):
             self.assertEqual(queued.count("之前的收件箱条目"), 1)
             self.assertIn("ACT-01", queued)
 
+    @POSIX_ONLY
     def test_05_automatic_sources_reject_symlinks_and_special_files(self):
         with fixture_repo() as repo, TemporaryDirectory() as outside:
             external = Path(outside) / "outside.md"
@@ -2064,6 +2075,7 @@ class FeishuBot(unittest.TestCase):
                     self.assertEqual(doc_calls, expected)
                     self.assertEqual(len(auth_calls), 2 if rotated in expected else 1)
 
+    @POSIX_ONLY
     def test_context_r1_b3_token_schema_startup_secrets_and_reload(self):
         cfg = self.config(FEISHU_USER_TOKEN_FILE="user.json")
         with fixture_repo() as repo:
@@ -2275,7 +2287,7 @@ class FeishuBot(unittest.TestCase):
                 self.assertEqual(card["risk_level"], "GREEN")
                 self.assertEqual((private / name).read_bytes(), original)
                 self.assertEqual((synced / name).read_text(encoding="utf-8"), "document123")
-                self.assertEqual(stat.S_IMODE((synced / name).stat().st_mode), 0o600)
+                assert_private_mode(self, synced / name)
 
             before = client.fetch_doc_markdown.call_count
             denied = bot.handle_event(self.event(command + "document123 custom-rules.md"), cfg, repo, client=client)
@@ -2762,7 +2774,7 @@ class FeishuBot(unittest.TestCase):
                 content = saved.read_text(encoding="utf-8")
                 self.assertTrue(content.startswith(title + "\n\n"))
                 self.assertNotIn(self.APP_SECRET, content)
-                self.assertEqual(stat.S_IMODE(saved.stat().st_mode), 0o600)
+                assert_private_mode(self, saved)
             for endpoint, expected in (("wiki/sheet1234", "暂不支持该类型节点"),
                                        ("docx/nul12345", "内容无效"),
                                        ("docx/large12345", "超过 512 KiB"),
@@ -4026,9 +4038,21 @@ with patch.object(bot.WebSocket, "connect", return_value=ws):
             self.assertEqual(len(errors), 1)
 
 
+def assert_private_mode(case, path):
+    """POSIX 上校验 0600；Windows 的 os.chmod 只切换只读位，权限由 NTFS ACL 承担。"""
+    if os.name == "posix":
+        case.assertEqual(stat.S_IMODE(Path(path).stat().st_mode), 0o600)
+
+
 def make_safe_node(parent: Path) -> str:
     bin_dir = parent / "_safe_bin"
     bin_dir.mkdir(mode=0o755, exist_ok=True)
+    if os.name == "nt":
+        # Windows 上 Popen 不能直接执行带 shebang 的脚本，改用真实解释器副本，
+        # 文件名必须是 node.exe 才能被 CreateProcess 接受。
+        wrapper = bin_dir / "node.exe"
+        shutil.copyfile(sys.executable, wrapper)
+        return str(wrapper)
     wrapper = bin_dir / "node"
     wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
     wrapper.chmod(0o755)
@@ -4127,6 +4151,7 @@ class FeishuAPIBridgeTests(unittest.TestCase):
             self.bridge.run("wiki/get_node.cjs", TOKEN="wikiFixture")
         self.assertNotIn(secret, str(caught.exception))
 
+    @POSIX_ONLY
     def test_credentials_follow_atomic_rotation_and_reject_unsafe_file_contents(self):
         config = self.root / "config.json"
         config.write_text(json.dumps({"appSecret": "fixture-app-only", "app_secret": "fixture-app-alt",
@@ -4205,6 +4230,7 @@ class FeishuAPIBridgeTests(unittest.TestCase):
             config.unlink()
             self.assertEqual(self.bridge.transport_env()["FEISHU_DOMAIN"], "https://open.other.test")
 
+    @POSIX_ONLY
     def test_skill_permissions_ancestor_alias_and_node_binary_are_checked(self):
         link = self.root / "skill-link"
         link.symlink_to(self.root, target_is_directory=True)
@@ -4254,6 +4280,7 @@ class FeishuAPIBridgeTests(unittest.TestCase):
                 fs_bridge.FeishuAPIBridge(child, cfg=self.cfg)
             fake_grand.chmod(0o755)
 
+    @POSIX_ONLY
     def test_script_and_recursive_helpers_are_pinned_and_rechecked(self):
         script = "docx/list_blocks.cjs"
         path = self.root / "scripts" / script
@@ -4319,7 +4346,11 @@ class FeishuAPIBridgeTests(unittest.TestCase):
             ):
                 with self.assertRaisesRegex(mp.ShadowPMError, error):
                     bridge.run(script, deadline=monotonic() + 0.8)
-                self.assertEqual(children[0].returncode, -signal.SIGKILL)
+                if os.name == "posix":
+                    self.assertEqual(children[0].returncode, -signal.SIGKILL)
+                else:
+                    # Windows 用 taskkill /T 收树，返回码不是 POSIX 信号语义。
+                    self.assertNotEqual(children[0].returncode, 0)
         with patch.object(fs_bridge.subprocess, "Popen") as popen, self.assertRaisesRegex(mp.ShadowPMError, "超时"):
             bridge.run("wiki/get_node.cjs", deadline=monotonic() - 1)
         popen.assert_not_called()
@@ -4687,7 +4718,7 @@ class FeishuLiveReferences(unittest.TestCase):
             self.assertEqual(pinned["header_color"], "blue")
             self.assertIn("进度", pinned["markdown_body"])
             path = repo / bot.PINNED_REFS
-            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            assert_private_mode(self, path)
             manifest = json.loads(path.read_text())
             self.assertEqual(manifest["version"], 2)
             pins = manifest["owners"]["ou_owner"]
