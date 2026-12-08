@@ -2606,23 +2606,24 @@ class FeishuBot(unittest.TestCase):
     def test_context_memory_ttl_turn_budget_and_inflight_clear(self):
         memory = bot.SessionMemory(ttl=10, max_turns=2)
         cfg = self.config()
-        with patch.object(bot.time, "monotonic", return_value=100) as clock:
-            for epoch in (100, 101, 102):
-                clock.return_value = epoch
-                memory.record("ou_owner", 0, "mouthpiece", str(epoch), "draft", "GREEN", "客户", cfg)
-            self.assertEqual([t.source for t in memory.snapshot("ou_owner")[0]], ["101", "102"])
-            clock.return_value = 111
-            self.assertEqual([t.source for t in memory.snapshot("ou_owner")[0]], ["102"])
-            _, in_flight = memory.snapshot("ou_owner")
-            memory.clear("ou_owner")
-            memory.record("ou_owner", in_flight, "mouthpiece", "old", "draft", "GREEN", "客户", cfg)
-            self.assertFalse(memory.snapshot("ou_owner")[0])
-        memory = bot.SessionMemory(max_turns=20)
-        for _ in range(10):
-            memory.record("ou_owner", 0, "mouthpiece", "甲" * 4000, "乙" * 1000, "GREEN", "客户", cfg)
-        turns, _ = memory.snapshot("ou_owner")
-        self.assertEqual(len(turns), bot.MAX_CONTEXT_CHARS // 3800)
-        self.assertEqual((len(turns[0].source), len(turns[0].reply_summary)), (3000, 800))
+        with fixture_repo() as repo:
+            with patch.object(bot.time, "monotonic", return_value=100) as clock:
+                for epoch in (100, 101, 102):
+                    clock.return_value = epoch
+                    memory.record("ou_owner", 0, "mouthpiece", str(epoch), "draft", "GREEN", "客户", cfg, repo_root=repo)
+                self.assertEqual([t.source for t in memory.snapshot("ou_owner")[0]], ["101", "102"])
+                clock.return_value = 111
+                self.assertEqual([t.source for t in memory.snapshot("ou_owner")[0]], ["102"])
+                _, in_flight = memory.snapshot("ou_owner")
+                memory.clear("ou_owner")
+                memory.record("ou_owner", in_flight, "mouthpiece", "old", "draft", "GREEN", "客户", cfg, repo_root=repo)
+                self.assertFalse(memory.snapshot("ou_owner")[0])
+            memory = bot.SessionMemory(max_turns=20)
+            for _ in range(10):
+                memory.record("ou_owner", 0, "mouthpiece", "甲" * 4000, "乙" * 1000, "GREEN", "客户", cfg, repo_root=repo)
+            turns, _ = memory.snapshot("ou_owner")
+            self.assertEqual(len(turns), bot.MAX_CONTEXT_CHARS // 3800)
+            self.assertEqual((len(turns[0].source), len(turns[0].reply_summary)), (3000, 800))
 
     def test_context_reports_reuse_only_eligible_latest_turn(self):
         cfg = self.config()
