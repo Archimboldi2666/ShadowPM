@@ -161,13 +161,14 @@ def read_dependencies(repo_root):
 
 
 def process_change(raw_text, cfg, repo_root=ROOT, *, now=None, force=False, local=False, dry_run=False,
-                   opener=None, alert_on_urgent_failure=False, urgent_notified=None):
+                   opener=None, alert_on_urgent_failure=False, urgent_notified=None,
+                   min_risk=None, inherited_urgent=False):
     digest_push.off_hours_window(cfg)
     raw_text = decode_input(raw_text.encode("utf-8"))
     if not raw_text.strip():
         raise ShadowPMError("变更输入为空", 2)
-    urgent = bool(digest_push.nuclear_reason(raw_text, cfg))
-    risk = digest_push.risk_level(raw_text, urgent)
+    urgent = inherited_urgent or bool(digest_push.nuclear_reason(raw_text, cfg))
+    risk = mouthpiece.max_risk(digest_push.risk_level(raw_text, urgent), min_risk)
     title = "变更影响确认卡"
     warnings = []
     with digest_push.emergency_on_failure(title, risk, urgent, cfg, repo_root, now, dry_run=dry_run,
