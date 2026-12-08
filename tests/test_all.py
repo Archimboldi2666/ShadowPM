@@ -4026,17 +4026,29 @@ with patch.object(bot.WebSocket, "connect", return_value=ws):
             self.assertEqual(len(errors), 1)
 
 
+def make_safe_node(parent: Path) -> str:
+    bin_dir = parent / "_safe_bin"
+    bin_dir.mkdir(mode=0o755, exist_ok=True)
+    wrapper = bin_dir / "node"
+    wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
+    wrapper.chmod(0o755)
+    return str(wrapper)
+
+
 class FeishuAPIBridgeTests(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name).resolve()
+        self.temp_root = Path(temp.name).resolve()
+        self.root = self.temp_root / "skill"
+        self.root.mkdir(mode=0o755)
+        self.node_bin = make_safe_node(self.temp_root)
         for script in fs_bridge.ALLOWED_SCRIPTS:
             path = self.root / "scripts" / script
             path.parent.mkdir(parents=True, exist_ok=True)
             path.touch()
         self.cfg = {"no_proxy": "*"}
-        with patch.object(fs_bridge.shutil, "which", return_value=sys.executable):
+        with patch.object(fs_bridge.shutil, "which", return_value=self.node_bin):
             self.bridge = fs_bridge.FeishuAPIBridge(self.root, cfg=self.cfg)
 
     def test_only_fixed_read_scripts_can_execute_and_paths_are_confined(self):
@@ -4071,7 +4083,7 @@ class FeishuAPIBridgeTests(unittest.TestCase):
                "APP_TOKEN": "ambient-token", "NODE_OPTIONS": "--require=untrusted"}
         popen = subprocess.Popen
         with patch.dict(os.environ, env, clear=True), patch.object(
-            fs_bridge.shutil, "which", return_value=sys.executable
+            fs_bridge.shutil, "which", return_value=self.node_bin
         ), patch.object(
             fs_bridge.subprocess, "Popen", wraps=popen
         ) as run:
@@ -4084,7 +4096,7 @@ class FeishuAPIBridgeTests(unittest.TestCase):
                                ("all_proxy", self.cfg["all_proxy"]), ("no_proxy", "*")):
                 expected_env[key] = expected_env[key.upper()] = value
             run.assert_called_once_with(
-                [str(Path(sys.executable).resolve()), str(script)], cwd=self.root, env=expected_env,
+                [self.node_bin, str(script)], cwd=self.root, env=expected_env,
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, shell=False,
                 start_new_session=True,
             )
@@ -4256,7 +4268,7 @@ class FeishuAPIBridgeTests(unittest.TestCase):
         entry.write_text("require('./nested'); const r = 'refresh_user_token.cjs';", encoding="utf-8")
         helper.write_text("{}", encoding="utf-8")
         refresher.write_text("console.log('ok');", encoding="utf-8")
-        with patch.object(fs_bridge.shutil, "which", return_value=sys.executable):
+        with patch.object(fs_bridge.shutil, "which", return_value=self.node_bin):
             bridge = fs_bridge.FeishuAPIBridge(self.root, cfg=self.cfg)
         self.assertTrue({path, entry, helper, refresher} <= set(bridge.script_digests))
         with patch.object(fs_bridge.subprocess, "Popen") as run:
@@ -4292,7 +4304,7 @@ class FeishuAPIBridgeTests(unittest.TestCase):
         }
         for script, (source, error) in scripts.items():
             (self.root / "scripts" / script).write_text(source, encoding="utf-8")
-        with patch.object(fs_bridge.shutil, "which", return_value=sys.executable):
+        with patch.object(fs_bridge.shutil, "which", return_value=self.node_bin):
             bridge = fs_bridge.FeishuAPIBridge(self.root, cfg=self.cfg)
         for script, (_, error) in scripts.items():
             popen = subprocess.Popen
@@ -4595,8 +4607,10 @@ class FeishuLiveReferences(unittest.TestCase):
 
     def test_bridge_settings_validate_and_single_owner_is_enforced_before_node(self):
         with TemporaryDirectory() as temp:
-            root = Path(temp)
-            (root / "scripts").mkdir()
+            base = Path(temp).resolve()
+            root = base / "skill"
+            (root / "scripts").mkdir(parents=True)
+            node_bin = make_safe_node(base)
             cfg = self.config(FEISHU_API_SKILL_DIR=str(root), no_proxy="*")
             for owners in ("", "ou_owner,ou_other"):
                 with patch.object(fs_bridge.shutil, "which") as node, self.assertRaisesRegex(
@@ -4604,7 +4618,7 @@ class FeishuLiveReferences(unittest.TestCase):
                 ):
                     bot.bot_config({**cfg, "FEISHU_ALLOWED_OPEN_IDS": owners})
                 node.assert_not_called()
-            with patch.object(fs_bridge.shutil, "which", return_value=sys.executable):
+            with patch.object(fs_bridge.shutil, "which", return_value=node_bin):
                 self.assertIsInstance(bot.bot_config(cfg)["_feishu_bridge"], fs_bridge.FeishuAPIBridge)
                 self.assertNotIn("_feishu_bridge",
                                  bot.bot_config({**cfg, "FEISHU_ALLOWED_OPEN_IDS": ""}, discover=True))
@@ -4639,14 +4653,16 @@ class FeishuLiveReferences(unittest.TestCase):
 
     def test_check_validates_bridge_scripts_without_running_node(self):
         with fixture_repo() as repo, TemporaryDirectory() as temp:
-            skill = Path(temp)
+            base = Path(temp).resolve()
+            skill = base / "skill"
+            node_bin = make_safe_node(base)
             for script in fs_bridge.ALLOWED_SCRIPTS:
                 target = skill / "scripts" / script
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.touch()
-            config = self.config(FEISHU_API_SKILL_DIR=temp, no_proxy="*")
+            config = self.config(FEISHU_API_SKILL_DIR=str(skill), no_proxy="*")
             with patch.object(mp, "load_env", return_value=config), patch.object(
-                fs_bridge.shutil, "which", return_value=sys.executable
+                fs_bridge.shutil, "which", return_value=node_bin
             ), patch.object(fs_bridge.subprocess, "Popen") as run, redirect_stderr(
                 io.StringIO()
             ) as stderr, redirect_stdout(io.StringIO()):
@@ -5003,11 +5019,12 @@ class FeishuLiveReferences(unittest.TestCase):
     def test_configured_bridge_masks_rotated_and_bot_secrets_on_cards_snapshots_and_wire(self):
         with fixture_repo() as repo:
             skill = repo / "fixture-skill"
+            node_bin = make_safe_node(repo)
             (skill / "scripts").mkdir(parents=True)
             (skill / "config.json").write_text('{"appSecret":"fixture-skill-secret"}', encoding="utf-8")
             token_path = skill / ".user_access_token.json"
             token_path.write_text('{"access_token":"fixture-first-skill-token"}', encoding="utf-8")
-            with patch.object(fs_bridge.shutil, "which", return_value=sys.executable):
+            with patch.object(fs_bridge.shutil, "which", return_value=node_bin):
                 cfg = bot.bot_config(self.config(FEISHU_API_SKILL_DIR=str(skill), ENABLE_REDACTION="false",
                                                  no_proxy="*"))
             bridge = cfg["_feishu_bridge"]
@@ -5171,7 +5188,9 @@ class FeishuLiveReferences(unittest.TestCase):
         with self.assertRaises(bot.FeishuContextError):
             bot.parse_feishu_doc_url("https://other.docs.fixture/docx/document123", cfg)
         with TemporaryDirectory() as temp:
-            skill = Path(temp)
+            base = Path(temp).resolve()
+            skill = base / "skill"
+            node_bin = make_safe_node(base)
             (skill / "scripts/bitable").mkdir(parents=True)
             (skill / "scripts/bitable/list_tables.cjs").write_text(
                 "import json\n"
@@ -5197,7 +5216,7 @@ class FeishuLiveReferences(unittest.TestCase):
                 "import json\nprint(json.dumps({'success': True, 'data': [{'fields': {'任务': '跨页完成'}}]}))\n",
                 encoding="utf-8",
             )
-            with patch.object(fs_bridge.shutil, "which", return_value=sys.executable):
+            with patch.object(fs_bridge.shutil, "which", return_value=node_bin):
                 bridge = fs_bridge.FeishuAPIBridge(skill, cfg={"no_proxy": "*"})
                 title, rendered, _, _ = bridge.fetch("base", "baseToken123", "tbl2")
             self.assertEqual(title, "第二页")
