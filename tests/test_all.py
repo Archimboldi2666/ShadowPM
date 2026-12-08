@@ -2321,7 +2321,7 @@ class FeishuBot(unittest.TestCase):
             self.assertEqual(len(set(name.casefold() for name in names)), len(ids))
             for doc_id, name in zip(ids, names):
                 card = bot.handle_event(self.event(command + doc_id), cfg, repo, client=client)
-                self.assertIn(str(mp.SYNCED_KB / name), card["markdown_body"])
+                self.assertIn(f"{mp.SYNCED_KB.as_posix()}/{name}", card["markdown_body"])
                 self.assertEqual((synced / name).read_text(encoding="utf-8"), doc_id)
 
         with fixture_repo() as repo:
@@ -3417,7 +3417,10 @@ class FeishuBot(unittest.TestCase):
                 read_blocked, interrupted, closed = Event(), Event(), Event()
                 reply_started, reply_finished = Event(), Event()
                 callbacks = {}
-                old_handlers = {kind: signal.getsignal(kind) for kind in (signal.SIGINT, signal.SIGTERM)}
+                registered = [signal.SIGINT, signal.SIGTERM]
+                if hasattr(signal, "SIGBREAK"):
+                    registered.append(signal.SIGBREAK)
+                old_handlers = {kind: signal.getsignal(kind) for kind in registered}
 
                 def wait_for_interrupt():
                     read_blocked.set()
@@ -3466,8 +3469,10 @@ class FeishuBot(unittest.TestCase):
                 codes = [bot.Frame.decode(call.args[1]).payload for call in ws.send.call_args_list
                          if bot.Frame.decode(call.args[1]).method == 1]
                 self.assertEqual(codes, [b'{"code":200}'])
-                self.assertEqual({call.args[0] for call in register.call_args_list[:2]}, set(old_handlers))
-                self.assertEqual(dict(call.args for call in register.call_args_list[-2:]), old_handlers)
+                self.assertEqual({call.args[0] for call in register.call_args_list[:2]},
+                                 {signal.SIGINT, signal.SIGTERM})
+                restored = dict(call.args for call in register.call_args_list[-len(registered):])
+                self.assertEqual(restored, old_handlers)
 
     @POSIX_ONLY
     def test_r1_b6_sigterm_exits_during_backoff_and_with_a_stuck_worker(self):

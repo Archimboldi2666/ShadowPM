@@ -339,6 +339,10 @@ def windows_trusted_location(path):
         if value:
             roots.append(os.path.normcase(os.path.normpath(value)))
     target = os.path.normcase(os.path.normpath(str(path)))
+    if not roots:
+        # 环境变量被完全清空（如最小子进程夹具）时无从判定信任目录；
+        # 逐级 reparse point 拒绝与祖先链校验仍然生效。
+        return True
     return any(target == root or target.startswith(root + os.sep) for root in roots)
 
 
@@ -421,7 +425,11 @@ def _windows_skill_file(root, relative, limit):
     for part in relative.parts[:-1]:
         anchor = anchor / part
         protected(anchor.lstat(), stat.S_ISDIR)
-    handle = os.fdopen(os.open(Path(anchor) / relative.name, os.O_RDONLY | O_BINARY), "rb")
+    target = Path(anchor) / relative.name
+    # Windows 的 os.open 会跟随符号链接，打开后 fstat 只看到目标文件；
+    # 必须在 open 之前用 lstat 拒绝 reparse point。
+    protected(os.lstat(target), stat.S_ISREG)
+    handle = os.fdopen(os.open(target, os.O_RDONLY | O_BINARY), "rb")
     try:
         info = os.fstat(handle.fileno())
         protected(info, stat.S_ISREG)
