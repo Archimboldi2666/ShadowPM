@@ -125,8 +125,10 @@ def finalize_card(card, risk):
     return limit_card(digest_push.neutralize_mentions(" ".join(card.splitlines()).strip()))
 
 
-def compile_change(raw_text, dependencies, cfg, redactor, opener=None, *, risk, warnings):
-    model = digest_push.ask_json(CHANGE_PROMPT, dependencies, raw_text, cfg, redactor, opener)
+def compile_change(raw_text, dependencies, cfg, redactor, opener=None, *, risk, warnings,
+                   extra_reference_docs="", repo_root=ROOT):
+    model = digest_push.ask_json(CHANGE_PROMPT, dependencies, raw_text, cfg, redactor, opener,
+                                 extra_reference_docs=extra_reference_docs, repo_root=repo_root)
 
     def clean(value):
         return digest_push.clean_text(value, redactor, cfg, warnings)
@@ -162,7 +164,7 @@ def read_dependencies(repo_root):
 
 def process_change(raw_text, cfg, repo_root=ROOT, *, now=None, force=False, local=False, dry_run=False,
                    opener=None, alert_on_urgent_failure=False, urgent_notified=None,
-                   min_risk=None, inherited_urgent=False):
+                   min_risk=None, inherited_urgent=False, extra_reference_docs=""):
     digest_push.off_hours_window(cfg)
     raw_text = decode_input(raw_text.encode("utf-8"))
     if not raw_text.strip():
@@ -179,7 +181,8 @@ def process_change(raw_text, cfg, repo_root=ROOT, *, now=None, force=False, loca
         except (OSError, ValueError):
             dependencies = ""
             warnings.append("已跳过无法安全读取的 module_deps.md")
-        result = compile_change(raw_text, dependencies, cfg, redactor, opener, risk=risk, warnings=warnings)
+        result = compile_change(raw_text, dependencies, cfg, redactor, opener, risk=risk, warnings=warnings,
+                                extra_reference_docs=extra_reference_docs, repo_root=repo_root)
         pending = len(result["confirm_owners"]) < 2
         parts = [result["confirmation_card"]]
         if result["affected_modules"]:
