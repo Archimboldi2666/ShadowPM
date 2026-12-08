@@ -4161,7 +4161,13 @@ class FeishuAPIBridgeTests(unittest.TestCase):
                 **options,
             )
             self.assertEqual(result["stdin"], {"page_size": 50})
-            self.assertEqual({key: result["env"][key] for key in expected_env}, expected_env)
+            if os.name == "posix":
+                self.assertEqual({key: result["env"][key] for key in expected_env}, expected_env)
+            else:
+                # Windows 环境变量名不区分大小写，http_proxy/HTTP_PROXY 会合并成一个键。
+                lowered = {key.lower(): value for key, value in result["env"].items()}
+                wanted = {key.lower(): value for key, value in expected_env.items()}
+                self.assertEqual({key: lowered[key] for key in wanted}, wanted)
             self.assertTrue(set(env).intersection(result["env"]) <= expected_env.keys())
             with self.assertRaisesRegex(mp.ShadowPMError, "参数无效"):
                 bridge.run("docx/list_blocks.cjs", DOC_ID="document123", APP_TOKEN="ambient")

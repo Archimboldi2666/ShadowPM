@@ -58,7 +58,7 @@ LaunchMouthpiece() {
     ; /d 跳过 AutoRun，/s 只剥掉最外层一对引号，路径已整体加引号，含空格也能跑。
     ; Hide 让 cmd 窗口不闪现。若想彻底去掉这层外壳，把下面 Run 的目标换成
     ;   q . pythonw . q . ' -X utf8 ' . q . scriptPath . q
-    ; 代价是失败时只剩提示音、没有日志。
+    ; 代价是失败时完全静默：stderr 为 None，那句 print 先抛异常，连提示音都弹不出来。
     try {
         Run(q . A_ComSpec . q . ' /d /s /c ' . q . command . q, repoRoot, 'Hide')
     } catch as err {

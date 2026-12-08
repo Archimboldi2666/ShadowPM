@@ -97,7 +97,7 @@ py -3 scripts\digest_push.py --check
 3. 命名「ShadowPM 嘴替」→ 右键属性：**起始位置**填 `C:\ShadowPM`，**快捷键**框里直接按下 `Ctrl+Alt+M` → 确定。
 4. 把快捷方式放在**开始菜单或桌面**（Windows 只为这两个位置的快捷方式注册全局热键）。
 
-方案 B 的代价：没有重试、没有日志；`pythonw.exe` 没有控制台，失败时只剩一声提示音。
+方案 B 的代价：没有重试、没有日志。而且 `pythonw.exe` 的控制台流为空（`sys.stderr` 是 `None`），脚本在写错误信息那一步就会抛异常，**失败时连提示音都不会有**——日常成功路径够用，一旦怀疑出问题，换回方案 A 看 `logs\mouthpiece_hotkey.log`。
 
 ### 日常验收
 
@@ -203,7 +203,7 @@ py -3 scripts\digest_push.py --check
 | 权限收紧 | `chmod 600` | `icacls /inheritance:r /grant:r`（`chmod` 在 NTFS 上只改只读位） |
 | 全局快捷键 | 快捷指令（`⌥R` / `⌃⌥R`） | AutoHotkey v2（`^!m`）或 `.lnk` 属性里的快捷键 |
 | 脚本外壳 | `/bin/zsh` + `export LANG` | `cmd /s /c` 做日志重定向，`pythonw.exe` 无控制台 |
-| UTF-8 | `LANG` / `LC_ALL` / `PYTHONUTF8=1` | `-X utf8` 或 `PYTHONUTF8=1`（`mouthpiece.py` 已内置 stdout/stderr 重配置） |
+| UTF-8 | `LANG` / `LC_ALL` / `PYTHONUTF8=1` | `-X utf8` 或 `PYTHONUTF8=1`（三个入口都已内置 stdout/stderr 重配置） |
 
 ## 9. 常见问题
 
