@@ -540,6 +540,25 @@ class Transport(unittest.TestCase):
         with local_server(respond) as url:
             self.assertEqual(mp.call_llm([], fake_config(url))[1]["attempts"], 2)
 
+    def test_reasoning_effort_is_optional_and_validated(self):
+        seen = []
+
+        def respond(_handler, payload):
+            seen.append(payload)
+            return 200, envelope(reply()), {}
+
+        with fixture_repo() as repo, local_server(respond) as url:
+            mp.call_llm([], fake_config(url))
+            mp.call_llm([], {**fake_config(url), "LLM_REASONING_EFFORT": "  "})
+            mp.call_llm([], {**fake_config(url), "LLM_REASONING_EFFORT": " LOW "})
+            self.assertNotIn("reasoning_effort", seen[0])
+            self.assertNotIn("reasoning_effort", seen[1])
+            self.assertEqual(seen[2]["reasoning_effort"], "low")
+            invalid = {**fake_config(url), "LLM_REASONING_EFFORT": "turbo"}
+            with self.assertRaisesRegex(mp.ShadowPMError, "LLM 地址"):
+                mp.call_llm([], invalid)
+            self.assertEqual(run_cli(repo, "", invalid, ("--check",))[0], 5)
+
     def test_connection_refused_preserves_clipboard(self):
         with fixture_repo() as repo, socket.socket() as reserved:
             reserved.bind(("127.0.0.1", 0))

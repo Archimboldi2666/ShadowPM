@@ -24,6 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 RED_LOCK_PREFIX = "【红灯高危-请人工审阅后再删掉本行】\n"
 VALID_ROLES = ("客户", "研发", "老板", "未知")
 VALID_RISKS = ("GREEN", "YELLOW", "RED")
+VALID_REASONING_EFFORTS = ("minimal", "low", "medium", "high", "xhigh")
 AI_BLACKLIST = (
     "好的，收到！", "非常理解您的心情", "非常理解您的焦虑", "综上所述", "总而言之", "请您放心",
     "您完全放心", "如有任何问题请随时联系我", "让我们携手推进", "感谢您的理解与支持", "作为一名项目经理",
@@ -389,9 +390,11 @@ def api_settings(cfg):
         timeout = float(cfg.get("LLM_TIMEOUT_SEC", "10"))
         temperature = float(cfg.get("LLM_TEMPERATURE", "0.3"))
         tokens = int(cfg.get("LLM_MAX_TOKENS", "600"))
+        effort = cfg.get("LLM_REASONING_EFFORT", "").strip().lower()
         if (url.scheme not in ("https", "http") or not url.hostname or url.username is not None
                 or url.query or url.fragment or not key or key == "sk-your-api-key-here" or not model
-                or not math.isfinite(timeout) or timeout <= 0 or not 0 <= temperature <= 2 or tokens <= 0):
+                or not math.isfinite(timeout) or timeout <= 0 or not 0 <= temperature <= 2 or tokens <= 0
+                or (effort and effort not in VALID_REASONING_EFFORTS)):
             raise ValueError
         _ = url.port
     except (KeyError, ValueError):
@@ -399,19 +402,22 @@ def api_settings(cfg):
     if (url.scheme == "http" and url.hostname not in ("localhost", "127.0.0.1", "::1")
             and cfg.get("ALLOW_INSECURE_HTTP", "false").strip().lower() != "true"):
         raise ShadowPMError("远程 LLM 地址必须使用 HTTPS，明文 HTTP 需显式配置 ALLOW_INSECURE_HTTP=true")
-    return base.rstrip("/") + "/chat/completions", key, model, timeout, temperature, tokens
+    return base.rstrip("/") + "/chat/completions", key, model, timeout, temperature, tokens, effort
 
 
 def call_llm(messages, cfg, opener=None) -> tuple[str, dict]:
-    url, key, model, timeout, temperature, tokens = api_settings(cfg)
+    url, key, model, timeout, temperature, tokens, effort = api_settings(cfg)
     if opener is None:
         active, _ = proxy_config(cfg, url)
         validate_route_security(url, active, cfg)
         opener = request.build_opener(ConfiguredProxy(active), NoRedirect())
-    body = json.dumps({
+    payload = {
         "model": model, "messages": messages, "temperature": temperature, "max_tokens": tokens,
         "response_format": {"type": "json_object"},
-    }, ensure_ascii=False).encode("utf-8")
+    }
+    if effort:
+        payload["reasoning_effort"] = effort
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = request.Request(url, body, {
         "Authorization": f"Bearer {key}", "Content-Type": "application/json", "Accept-Encoding": "gzip",
     })
