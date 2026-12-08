@@ -52,8 +52,10 @@
 - [x] Windows 启用 `FEISHU_API_SKILL_DIR` 时的结构化只读桥接（docx/wiki/base/sheets/board）。
 
 ### 阶段 4：CI 与回归
-- [ ] 三平台矩阵 CI 全绿。
-- [ ] 平台专项单测（reparse point 拦截、Win32 剪贴板往返、`taskkill /T` 收树）。
+- [x] 三平台矩阵 CI 全绿（`ubuntu-latest` / `macos-latest` / `windows-latest`，214 项单测 + 离线评测）。
+- [x] reparse point 拦截、符号链接技能文件拒绝、`taskkill /T` 收进程树：由既有用例在 Windows runner 上**真实执行**覆盖。
+- [ ] Win32 剪贴板往返（`OpenClipboard` + UTF-16 `CF_UNICODETEXT`）尚无自动化测试，属手工验收项。
+- [ ] `workflows/windows/install_tasks.ps1` 的 `-DryRun` 需在真实 Windows 桌面机跑一次（CI 无交互会话，不注册任务计划）。
 
 ---
 
