@@ -112,12 +112,14 @@ python3 scripts/mouthpiece.py --check
    python3 scripts/feishu_bot.py --check
    python3 scripts/feishu_bot.py
    ```
-   - 直接发消息（支持文字、富文本 `post`、以及多选群聊**合并转发 `merge_forward`**）→ 嘴替模式（返回 🟢/🟡/🔴 彩色卡片，RED 固定红锁，同时写入 10 分钟短时记忆供连续追问改稿）。转发最多处理 50 条消息，单次展开共用 512 KiB 和 8 次飞书 HTTP 请求预算，截断时提示人工复核。
+   - 直接发消息（支持文字、富文本 `post`、多选群聊**合并转发 `merge_forward`**，且消息内直接附带的飞书 `docx`/`wiki`/`base`/`sheets`/`board` 链接会自动实时读取前 2 个作为当次结构化参考上下文）→ 嘴替模式（返回 🟢/🟡/🔴 彩色卡片，RED 固定红锁，同时写入 10 分钟短时记忆供连续追问改稿）。
+   - `/pin <飞书链接> [别名]`、`/pins`、`/unpin <别名或编号>`、`/refresh`（`/刷新`）→ 动态挂载最多 5 个飞书实时数据源（支持文档表格/复选框/嵌入多维表格/独立多维表格/电子表格/画板），只存链接引用至 `kb/private/pinned_refs.json`，5 分钟内存缓存按需实时拉取（需在 `.env` 配置本机 `FEISHU_API_SKILL_DIR=~/.codex/skills/feishu-api` 且单宿主绑定，未配置时优雅降级为纯标准库只读）。
+     使用 Clash 或 macOS 系统代理且有意让飞书直连时，将 `NO_PROXY` 和 `no_proxy` 都设为 `localhost,127.0.0.1,feishu.cn,.feishu.cn`，保留已有的绕过项。若飞书必须走代理，需使用支持该代理的技能传输层，或清空 `FEISHU_API_SKILL_DIR` 使用内置 REST 客户端。
    - `/clear` 或 `/清空` → 清空当前短时上下文记忆（切换项目防串台）
    - `/digest [文本]` 或 `/摘要 [文本]` → 三视角汇总卡（不带文本时若刚转发过聊天记录则自动汇总该段对话，否则扫描本地 `kb/private/`）
    - `/radar [变更内容]` 或 `/变更 [变更内容]` → ≤150 字变更影响确认卡（不带文本时自动承接最近短时上下文）
-   - `/sync <飞书 docx/wiki 链接> [文件名.md]` 或 `/同步` → 只读拉取云文档正文，写入 `kb/private/synced/`，作为外部参考资料挂载。配置 `FEISHU_USER_TOKEN_FILE` 时，`FEISHU_ALLOWED_OPEN_IDS` 须仅有一位宿主。令牌 JSON 须包含有效的 `access_token`、`saved_at`（Unix 秒级时间戳或带时区的 ISO-8601 UTC 字符串）与 `expires_in`（有效期，秒），且剩余有效期须超过 30 秒。应用明确遇到文档权限拒绝码时，才可使用该宿主的本地只读用户令牌。
-   - `/kb` 或 `/知识库` → 查看本地资料与同步资料的实际挂载字符、共用预算和截断状态。共用预算默认 8,000 字符，优先挂载本地资料。
+   - `/sync <飞书链接> [文件名.md]` 或 `/同步` → 只读拉取云文档/多维表格/电子表格结构化内容，写入 `kb/private/synced/` 供离线快照或 Phase 1 微信快捷键使用（作为外部不可信参考层挂载；配置 `FEISHU_USER_TOKEN_FILE` 或 `FEISHU_API_SKILL_DIR` 时，`FEISHU_ALLOWED_OPEN_IDS` 须仅有一位宿主）。
+   - `/kb` 或 `/知识库` → 查看本地资料、已 `/pin` 实时源与同步资料的挂载状态和字符预算。
    - `/help` 或 `/帮助` → 指令速查卡
 4. **macOS `launchd` 后台常驻（可选，合盖唤醒自动重连）**：
    ```bash

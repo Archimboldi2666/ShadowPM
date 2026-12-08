@@ -6,9 +6,11 @@ import argparse
 import base64
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import errno
 import hashlib
 import http.client
+import ipaddress
 import json
 import math
 import os
@@ -23,15 +25,17 @@ import struct
 import sys
 import threading
 import time
+import unicodedata
 from urllib import error, parse, request
 from uuid import uuid4
 
 if __package__:
-    from . import change_radar, digest_push, local_files, mouthpiece
+    from . import change_radar, digest_push, feishu_api_bridge, local_files, mouthpiece
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import change_radar
     import digest_push
+    import feishu_api_bridge
     import local_files
     import mouthpiece
 
@@ -57,6 +61,13 @@ WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 TOKEN_EXPIRED = (99991663, 99991664, 99991665, 99991668)
 DOC_PERMISSION_CODES = (99991672, 99991679, 1770032, 131006, 1254302)
 DOC_TOKEN = re.compile(r"[A-Za-z0-9_-]{8,64}")
+RESOURCE_KINDS = ("docx", "wiki", "base", "sheets", "board")
+PINNED_REFS = Path("kb/private/pinned_refs.json")
+MAX_PIN_MANIFEST_BYTES = 512 * 1024
+PIN_SYNC_TIMEOUT = 20.0
+REFERENCE_TIMEOUT = 30.0
+FEISHU_URL = re.compile(r"https://" + r"[A-Za-z0-9!#$%&*+,./:;=?@^_{|}~-]+", re.I)
+MAX_PINS = 32
 DOC_SHARE_PARAMS = frozenset((
     "from", "fromScene", "wiki_space_id", "doc_from", "sheet", "table", "view", "open_in_browser",
     "hash", "ccm_open_type", "pre_pathname", "source", "scene", "tab",
@@ -70,7 +81,11 @@ HELP = ("直接发送文字、富文本（post）或合并转发（merge_forward
         "**/radar [变更内容]** 或 **/变更 [变更内容]** · 生成变更影响确认卡\n\n"
         "**/clear** 或 **/清空** · 清空你的近期上下文\n\n"
         "**/sync <飞书链接> [文件名.md]** 或 **/同步** · 只读同步云文档到本地知识库\n\n"
-        "**/kb** 或 **/知识库** · 查看本地知识库与字符预算\n\n"
+        "**/pin <飞书链接> [别名]** 或 **/挂载** · 挂载实时引用\n\n"
+        "**/pins** 或 **/已挂载** · 查看实时引用和缓存状态\n\n"
+        "**/unpin <别名或编号>** 或 **/卸载** · 移除实时引用\n\n"
+        "**/refresh** 或 **/刷新** · 清空实时引用缓存\n\n"
+        "**/kb** 或 **/知识库** · 查看本地知识库、实时引用与共享字符预算\n\n"
         "群聊发起的结果会发到你的单聊。免打扰期间可在摘要或变更指令后加 **--force**。\n\n"
         "**/help** 或 **/帮助** · 查看指令")
 
@@ -135,12 +150,56 @@ def bot_config(cfg, *, discover=False):
     if not discover:
         if token_file and len(cfg["allowed_open_ids"]) != 1:
             raise ShadowPMError("配置 FEISHU_USER_TOKEN_FILE 时 FEISHU_ALLOWED_OPEN_IDS 只能包含唯一一位宿主 open_id", 2)
-        if not cfg["allowed_open_ids"]:
-            raise ShadowPMError("请填写 FEISHU_ALLOWED_OPEN_IDS", 2)
     cfg["FEISHU_USER_TOKEN_FILE"] = token_file
+    configure_references(cfg, discover=discover)
+    if not discover and not cfg["allowed_open_ids"]:
+        raise ShadowPMError("请填写 FEISHU_ALLOWED_OPEN_IDS", 2)
     # This entry point never opts into remote cleartext, including its LLM calls.
     cfg["ALLOW_INSECURE_HTTP"] = "false"
     return cfg
+
+
+def pin_settings(cfg):
+    settings = (("FEISHU_PIN_CACHE_TTL_SEC", "300", 10, 3600),
+                ("FEISHU_MAX_PINS", "5", 1, MAX_PINS))
+    values = []
+    for key, default, lower, upper in settings:
+        value = str(cfg.get(key, default)).strip()
+        if not re.fullmatch(r"[0-9]{1,4}", value) or not lower <= int(value) <= upper:
+            raise FeishuContextError(f"{key} 必须为 {lower}–{upper} 的整数", 2)
+        values.append(int(value))
+    return tuple(values)
+
+
+def require_bridge_owner(cfg, open_id=None):
+    allowed = cfg.get("allowed_open_ids", csv_ids(cfg.get("FEISHU_ALLOWED_OPEN_IDS", "")))
+    if len(allowed) != 1 or (open_id is not None and open_id not in allowed):
+        raise FeishuContextError("配置 FEISHU_API_SKILL_DIR 时 FEISHU_ALLOWED_OPEN_IDS 只能包含唯一一位宿主 open_id", 2)
+
+
+def attach_bridge(cfg, bridge):
+    cfg["_feishu_bridge"] = bridge
+    cfg["_bridge_credentials"] = bridge.runtime_secrets
+
+
+def configure_references(cfg, *, discover=False):
+    ttl, max_pins = pin_settings(cfg)
+    raw_dir = cfg.get("FEISHU_API_SKILL_DIR", "").strip()
+    if re.search(r"[\x00-\x1f\x7f]", raw_dir):
+        raise FeishuContextError("FEISHU_API_SKILL_DIR 路径无效", 2)
+    cfg["FEISHU_API_SKILL_DIR"] = raw_dir
+    cfg["_reference_cache"] = feishu_api_bridge.FeishuBridgeCache(ttl)
+    cfg["_max_pins"] = max_pins
+    if discover and len(cfg.get("allowed_open_ids", ())) != 1:
+        cfg.pop("_feishu_bridge", None)
+        cfg.pop("_bridge_credentials", None)
+        return
+    if raw_dir:
+        require_bridge_owner(cfg)
+        attach_bridge(cfg, feishu_api_bridge.FeishuAPIBridge(raw_dir, cfg=cfg))
+    elif cfg.get("_feishu_bridge") is not None:
+        require_bridge_owner(cfg)
+        attach_bridge(cfg, cfg["_feishu_bridge"])
 
 
 mask_secrets = mouthpiece.mask_credentials
@@ -368,7 +427,9 @@ def route_command(text):
     command, *tail = text.split(maxsplit=1)
     route = {"/help": "help", "/帮助": "help", "/digest": "digest", "/摘要": "digest",
              "/radar": "radar", "/变更": "radar", "/clear": "clear", "/清空": "clear",
-             "/sync": "sync", "/同步": "sync", "/kb": "kb", "/知识库": "kb"}.get(command)
+             "/sync": "sync", "/同步": "sync", "/kb": "kb", "/知识库": "kb",
+             "/pin": "pin", "/挂载": "pin", "/pins": "pins", "/已挂载": "pins",
+             "/unpin": "unpin", "/卸载": "unpin", "/refresh": "refresh", "/刷新": "refresh"}.get(command)
     return (route, tail[0].strip() if tail else "") if route else ("mouthpiece", text)
 
 
@@ -568,30 +629,346 @@ def expand_merge_forward(message_id, client, *, cfg=None):
     return ForwardedContext(transcript, risk_floor, urgent, incomplete)
 
 
-def parse_feishu_doc_url(url, cfg):
+def dns_hostname(host):
+    return all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in host.split("."))
+
+
+def configured_resource_hosts(cfg):
+    hosts = []
+    for key in ("FEISHU_API_BASE", "FEISHU_BASE_URL"):
+        raw = cfg.get(key, "").strip()
+        if not raw:
+            continue
+        try:
+            target = parse.urlsplit(raw)
+            host = target.hostname or ""
+            if (target.scheme != "https" or target.username is not None or target.port == 0
+                    or not dns_hostname(host) or "." not in host or host.rsplit(".", 1)[1].isdigit()
+                    or host.endswith((".local", ".localhost", ".internal", ".lan", ".home", ".localdomain"))):
+                continue
+        except ValueError:
+            continue
+        try:
+            ipaddress.ip_address(host)
+            continue
+        except ValueError:
+            parent = host.removeprefix("open.")
+            for candidate in ((host, parent) if "." in parent else (host,)):
+                if candidate not in hosts:
+                    hosts.append(candidate)
+    return tuple(hosts)
+
+
+def parse_feishu_resource_url(url, cfg, *, legacy_doc=False):
     try:
         if not isinstance(url, str) or not url.isascii() or re.search(r"[\x00-\x20\x7f\\#]", url):
             raise ValueError
         target = parse.urlsplit(url)
         host = target.hostname or ""
-        loopback = host in mouthpiece.LOOPBACK_HOSTS and parse.urlsplit(
+        loopback = legacy_doc and host in mouthpiece.LOOPBACK_HOSTS and parse.urlsplit(
             cfg.get("FEISHU_API_BASE", "")).hostname in mouthpiece.LOOPBACK_HOSTS
-        official = all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
-                       for label in host.split(".")) and any(
+        official = dns_hostname(host) and any(
             host == domain or host.endswith("." + domain) for domain in ("feishu.cn", "larkoffice.com"))
+        approved = official or host in configured_resource_hosts(cfg)
         if (target.username is not None or target.port == 0 or
                 not (loopback and target.scheme in ("http", "https")
-                     or official and target.scheme == "https" and target.port in (None, 443))):
+                     or approved and target.scheme == "https" and target.port in (None, 443))):
             raise ValueError
         query = parse.parse_qsl(target.query, keep_blank_values=True, strict_parsing=True, max_num_fields=32)
         if any(key not in DOC_SHARE_PARAMS for key, _ in query):
             raise ValueError
         _, kind, token = target.path.split("/")
-        if kind not in ("docx", "wiki") or not DOC_TOKEN.fullmatch(token):
+        kinds = ("docx", "wiki") if legacy_doc else RESOURCE_KINDS
+        if kind not in kinds or not DOC_TOKEN.fullmatch(token):
             raise ValueError
+        sub_id = None
+        if not legacy_doc:
+            sub_keys = {"base": ("table",), "sheets": ("sheet",), "wiki": ("table", "sheet")}
+            selected = [value for key, value in query if key in sub_keys.get(kind, ())]
+            if selected:
+                if len(selected) != 1 or not feishu_api_bridge.valid_id(selected[0]):
+                    raise ValueError
+                sub_id = selected[0]
     except ValueError:
-        raise FeishuContextError("请使用有效的飞书 HTTPS 云文档或知识库链接（/docx/ 或 /wiki/）") from None
+        if legacy_doc:
+            raise FeishuContextError("请使用有效的飞书 HTTPS 云文档或知识库链接（/docx/ 或 /wiki/）") from None
+        raise FeishuContextError("请使用有效的飞书 HTTPS 链接（/docx/、/wiki/、/base/、/sheets/ 或 /board/）") from None
+    return kind, token, sub_id
+
+
+def parse_feishu_doc_url(url, cfg):
+    kind, token, _ = parse_feishu_resource_url(url, cfg, legacy_doc=True)
     return kind, token
+
+
+def extract_feishu_urls(text, cfg, limit=2):
+    urls, seen = [], set()
+    for match in FEISHU_URL.finditer(text):
+        if len(urls) >= limit:
+            break
+        url = match[0].rstrip(".,;!?")
+        try:
+            resource = parse_feishu_resource_url(url, cfg)
+        except FeishuContextError:
+            continue
+        if resource not in seen:
+            seen.add(resource)
+            urls.append(url)
+    return urls
+
+
+def canonical_resource_url(url, resource):
+    target = parse.urlsplit(url)
+    kind, token, sub_id = resource
+    canonical = f"https://{target.hostname}/{kind}/{token}"
+    if sub_id is not None:
+        key = "sheet" if kind == "sheets" or (kind == "wiki" and "sheet" in parse.parse_qs(target.query)) else "table"
+        canonical += f"?{key}={sub_id}"
+    return canonical
+
+
+def normalized_alias(alias):
+    return unicodedata.normalize("NFKC", alias).strip().casefold()
+
+
+def read_pin_manifest(repo_root, cfg):
+    try:
+        text = local_files.read_text(repo_root, repo_root / PINNED_REFS, optional=True, limit=MAX_PIN_MANIFEST_BYTES)
+        if not text:
+            return {}, False
+        manifest = json.loads(text, object_pairs_hook=mouthpiece.reject_duplicate_keys)
+        reject_nul_strings(manifest)
+        legacy = False
+        if isinstance(manifest, dict) and manifest.get("version") == 2:
+            owners = manifest.get("owners")
+        elif isinstance(manifest, list) or (isinstance(manifest, dict) and manifest.get("version", 1) == 1
+                                            and "refs" in manifest):
+            legacy = True
+            allowed = cfg.get("allowed_open_ids", csv_ids(cfg.get("FEISHU_ALLOWED_OPEN_IDS", "")))
+            if len(allowed) != 1:
+                raise FeishuContextError("旧版实时引用清单缺少归属，须有唯一一位宿主才能读取")
+            owners = {next(iter(allowed)): manifest if isinstance(manifest, list) else manifest["refs"]}
+        else:
+            raise ValueError
+        if not isinstance(owners, dict):
+            raise ValueError
+        for owner, pins in owners.items():
+            if not valid_id(owner) or not isinstance(pins, list) or len(pins) > MAX_PINS:
+                raise ValueError
+            aliases, resources = set(), set()
+            for pin in pins:
+                if (not isinstance(pin, dict) or not all(isinstance(pin.get(key), str)
+                        for key in ("alias", "url", "kind", "token", "title", "pinned_at"))
+                        or not valid_alias(pin["alias"])):
+                    raise ValueError
+                try:
+                    resource = parse_feishu_resource_url(pin["url"], cfg)
+                except FeishuContextError:
+                    raise ValueError from None
+                alias = normalized_alias(pin["alias"])
+                if resource != pin_resource(pin) or alias in aliases or resource in resources:
+                    raise ValueError
+                aliases.add(alias)
+                resources.add(resource)
+                pin["url"] = canonical_resource_url(pin["url"], resource)
+        return owners, legacy
+    except FeishuContextError:
+        raise
+    except (ShadowPMError, OSError, ValueError, RecursionError):
+        raise FeishuContextError("实时引用清单无法安全读取，请检查 pinned_refs.json") from None
+
+
+def read_pins(repo_root, cfg, open_id):
+    owners, legacy = read_pin_manifest(repo_root, cfg)
+    if legacy and open_id in owners:
+        with local_files.locked(repo_root, (repo_root / PINNED_REFS).with_suffix(".lock")):
+            owners, legacy = read_pin_manifest(repo_root, cfg)
+            if legacy and open_id in owners:
+                write_pin_manifest(repo_root, owners)
+    return owners.get(open_id, [])
+
+
+def write_pin_manifest(repo_root, owners):
+    serialized = json.dumps({"version": 2, "owners": owners}, ensure_ascii=False, indent=2) + "\n"
+    if len(serialized.encode("utf-8")) > MAX_PIN_MANIFEST_BYTES:
+        raise FeishuContextError("实时引用清单超过 512 KiB 写入上限")
+    local_files.atomic_write(repo_root, repo_root / PINNED_REFS, serialized)
+
+
+def valid_alias(alias):
+    return bool(normalized_alias(alias)) and len(alias) <= 64 and not re.search(r"[\x00-\x1f\x7f]", alias)
+
+
+def pin_resource(pin):
+    return pin["kind"], pin["token"], pin.get("sub_id")
+
+
+def pin_position(pins, selector):
+    norm = normalized_alias(selector)
+    index = next((index for index, pin in enumerate(pins) if normalized_alias(pin["alias"]) == norm), None)
+    if index is None and re.fullmatch(r"[0-9]{1,2}", selector):
+        cursor = int(selector) - 1
+        if 0 <= cursor < len(pins):
+            return cursor
+    return index
+
+
+def reference_cache(cfg):
+    cache = cfg.get("_reference_cache")
+    return cache if cache is not None else feishu_api_bridge.FeishuBridgeCache(pin_settings(cfg)[0])
+
+
+def reference_key(resource, open_id):
+    return (open_id, *resource)
+
+
+def fetch_resource(resource, cfg, client, open_id, *, deadline):
+    feishu_api_bridge.seconds_left(deadline)
+    kind, token, sub_id = resource
+    bridge = cfg.get("_feishu_bridge")
+    if bridge is not None:
+        require_bridge_owner(cfg, open_id)
+        try:
+            return bridge.fetch(kind, token, sub_id, deadline=deadline)
+        except ShadowPMError as exc:
+            raise FeishuContextError(str(exc), exc.code) from None
+    if kind not in ("docx", "wiki"):
+        raise FeishuContextError("读取该类型的飞书链接需要配置 FEISHU_API_SKILL_DIR")
+    if client is None:
+        raise FeishuContextError("离线模式无法读取飞书云文档，请在长连接机器人中使用")
+    result = client.fetch_doc_markdown(kind, token, open_id=open_id, deadline=deadline)
+    feishu_api_bridge.seconds_left(deadline)
+    return result
+
+
+def cached_reference(resource, cfg, client, open_id, cache, *, deadline, fresh=False):
+    def load():
+        title, body, _, _ = fetch_resource(resource, cfg, client, open_id, deadline=deadline)
+        if not body.strip():
+            raise FeishuContextError("飞书资源暂无可读取的正文")
+        kind, token, _ = resource
+        return (mask_secrets(title, cfg) or kind, kind, token,
+                feishu_api_bridge.limited_content(mask_secrets(body, cfg)))
+
+    return cache.fetch(reference_key(resource, open_id), load, fresh=fresh)
+
+
+def pin_label(value, cfg, redactor):
+    if redactor is not None:
+        value = mouthpiece.sanitize_reference_text(value, cfg, redactor)
+    return " ".join(value.split()).replace("`", "'")[:120]
+
+
+def list_pins(repo_root, cfg, open_id):
+    pins = read_pins(repo_root, cfg, open_id)
+    if not pins:
+        return "暂无挂载的飞书实时引用"
+    redactor = mouthpiece.reference_redactor(repo_root, cfg)
+    cache = reference_cache(cfg)
+    lines = []
+    for index, pin in enumerate(pins, start=1):
+        age = cache.age(reference_key(pin_resource(pin), open_id))
+        status = "待拉取" if age is None else f"已缓存 {age}秒前"
+        alias, title = (pin_label(pin[key], cfg, redactor) for key in ("alias", "title"))
+        lines.append(f"{index}. `{alias}` · {pin['kind']} · `{title}` · {status}")
+    return "\n".join(lines)
+
+
+def manage_pin(route, arg, cfg, repo_root, client, open_id):
+    if not valid_id(open_id):
+        raise FeishuContextError("实时引用需要有效的宿主 open_id")
+    path = repo_root / PINNED_REFS
+    lock = path.with_suffix(".lock")
+    if route == "unpin":
+        if not arg:
+            return card_result("Shadow PM · 实时引用", "用法 **/unpin <别名或编号>**")
+        with local_files.locked(repo_root, lock):
+            owners, _ = read_pin_manifest(repo_root, cfg)
+            pins = owners.get(open_id, [])
+            index = pin_position(pins, arg)
+            if index is None:
+                raise FeishuContextError("未找到实时引用，请用 /pins 查看可用别名或编号")
+            pins.pop(index)
+            if not pins:
+                owners.pop(open_id)
+            write_pin_manifest(repo_root, owners)
+        return card_result("Shadow PM · 已卸载实时引用", "可用 /pins 查看剩余引用")
+
+    fields = arg.split(maxsplit=1)
+    if not fields:
+        return card_result("Shadow PM · 实时引用", "用法 **/pin <飞书链接> [别名]**")
+    url = fields[0]
+    resource = parse_feishu_resource_url(url, cfg)
+    kind, token, sub_id = resource
+    alias = fields[1].strip() if len(fields) == 2 else sub_id or token
+    if not valid_alias(alias):
+        raise FeishuContextError("实时引用别名须为 1–64 字符的单行文本")
+    redactor = mouthpiece.reference_redactor(repo_root, cfg)
+    cap = cfg.get("_max_pins", pin_settings(cfg)[1])
+    norm = normalized_alias(alias)
+
+    def position(pins):
+        index = next((index for index, pin in enumerate(pins) if pin_resource(pin) == resource), None)
+        if any(other != index and normalized_alias(pin["alias"]) == norm for other, pin in enumerate(pins)):
+            raise FeishuContextError("该实时引用别名已占用")
+        if index is None and len(pins) >= cap:
+            raise FeishuContextError(f"实时引用已达 {cap} 条上限，请先用 /unpin 卸载")
+        return index
+
+    position(read_pins(repo_root, cfg, open_id))
+    ref = cached_reference(resource, cfg, client, open_id, reference_cache(cfg),
+                           deadline=time.monotonic() + PIN_SYNC_TIMEOUT, fresh=True)
+    title = pin_label(ref.title, cfg, redactor) or kind
+    pin = dict(alias=alias, url=canonical_resource_url(url, resource), kind=kind, token=token, sub_id=sub_id, title=title,
+               pinned_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    with local_files.locked(repo_root, lock):
+        owners, _ = read_pin_manifest(repo_root, cfg)
+        pins = owners.setdefault(open_id, [])
+        index = position(pins)
+        if index is None:
+            pins.append(pin)
+        else:
+            pins[index] = pin
+        write_pin_manifest(repo_root, owners)
+    return card_result("Shadow PM · 已挂载实时引用", f"`{pin_label(alias, cfg, redactor)}` · {kind} · `{title}`")
+
+
+def collect_references(text, cfg, repo_root, client, open_id):
+    deadline = time.monotonic() + REFERENCE_TIMEOUT
+    bridge = cfg.get("_feishu_bridge")
+    warnings = []
+    resources = {}
+    if bridge is not None:
+        for index, url in enumerate(extract_feishu_urls(text, cfg), start=1):
+            resources[parse_feishu_resource_url(url, cfg)] = f"消息内链接 {index}"
+    try:
+        pins = read_pins(repo_root, cfg, open_id)
+        cap = cfg.get("_max_pins", pin_settings(cfg)[1])
+        if len(pins) > cap:
+            warnings.append(f"实时引用超过 FEISHU_MAX_PINS，本次仅挂载前 {cap} 条")
+        for index, pin in enumerate(pins[:cap], start=1):
+            resources.setdefault(pin_resource(pin), f"挂载引用 {index}")
+    except FeishuContextError:
+        warnings.append("实时引用清单无法读取，本次已跳过")
+    if not resources:
+        return "", "\n".join(warnings)
+    try:
+        mouthpiece.reference_redactor(repo_root, cfg)
+    except ShadowPMError:
+        warnings.append("实时引用缺少有效的脱敏映射，本次已跳过")
+        return "", "\n".join(warnings)
+    sections = []
+    cache = reference_cache(cfg)
+    for resource, label in resources.items():
+        if time.monotonic() >= deadline:
+            warnings.append("实时引用读取超时，其余引用本次已跳过")
+            break
+        try:
+            ref = cached_reference(resource, cfg, client, open_id, cache, deadline=deadline)
+            sections.append(f"## {label} · {ref.title}\n\n{ref.content}")
+        except (ShadowPMError, OSError, ValueError, RecursionError):
+            warnings.append(f"{label} 暂不可读，本次已跳过")
+    return "\n\n".join(sections), "\n".join(warnings)
 
 
 def resolve_sync_filename(name, doc_id):
@@ -614,8 +991,14 @@ def resolve_sync_filename(name, doc_id):
 def kb_inventory(repo_root, cfg):
     inventory = mouthpiece.KnowledgeInventory()
     _, curated, redactor, synced = mouthpiece.prepare(repo_root, cfg, include_synced=True, inventory=inventory)
-    files = [(redactor.redact(name, outbound=False) if redactor else name, count)
-             for name, count in inventory.files]
+    ref_redactor = mouthpiece.reference_redactor(repo_root, cfg, redactor)
+    files = [
+        (mouthpiece.sanitize_reference_text(name, cfg, ref_redactor)
+         if name.startswith("synced/")
+         else (mouthpiece.mask_wire_text(redactor.redact(name, outbound=False), cfg)
+               if redactor else mouthpiece.mask_wire_text(name, cfg)), count)
+        for name, count in inventory.files
+    ]
     return files, len(curated) + len(synced), mouthpiece.kb_char_limit(cfg), inventory.truncated
 
 
@@ -628,12 +1011,20 @@ def sync_document(arg, cfg, repo_root, client, open_id):
     fields = arg.split(maxsplit=1)
     if not fields:
         return card_result("Shadow PM · 知识库同步", "用法：**/sync <飞书链接> [文件名.md]** 或 **/同步**")
-    kind, token = parse_feishu_doc_url(fields[0], cfg)
+    bridge = cfg.get("_feishu_bridge")
+    if bridge is not None:
+        kind, token, sub_id = parse_feishu_resource_url(fields[0], cfg)
+    else:
+        try:
+            kind, token = parse_feishu_doc_url(fields[0], cfg)
+        except FeishuContextError:
+            kind, token, _ = parse_feishu_resource_url(fields[0], cfg)
+        sub_id = None
     requested_name = resolve_sync_filename(fields[1], token) if len(fields) > 1 else None
-    if client is None:
+    if bridge is None and kind in ("docx", "wiki") and client is None:
         raise FeishuContextError("离线模式无法同步飞书云文档，请在长连接机器人中使用 /sync")
     mouthpiece.kb_char_limit(cfg)
-    mouthpiece.project_redactor(repo_root, cfg)
+    redactor = mouthpiece.reference_redactor(repo_root, cfg)
     redaction_map = (repo_root / cfg.get("REDACTION_MAP_PATH", "kb/private/redaction_map.json")).resolve()
 
     def checked_target(filename):
@@ -652,15 +1043,21 @@ def sync_document(arg, cfg, repo_root, client, open_id):
 
     if requested_name or kind == "docx":
         checked_target(requested_name or resolve_sync_filename(None, token))
-    title, content, doc_id, auth_mode = client.fetch_doc_markdown(kind, token, open_id=open_id)
-    filename = requested_name or resolve_sync_filename(None, doc_id)
+    title, content, doc_id, auth_mode = fetch_resource((kind, token, sub_id), cfg, client, open_id,
+                                                     deadline=time.monotonic() + PIN_SYNC_TIMEOUT)
+    if sub_id and bridge is not None:
+        identity = hashlib.sha256(f"{kind}/{doc_id}/{sub_id}".encode("ascii")).hexdigest()[:32]
+        filename = requested_name or f"50-feishu-{identity}.md"
+    else:
+        filename = requested_name or resolve_sync_filename(None, doc_id)
     target = checked_target(filename)
     content = content.strip()
     if not content:
         raise FeishuContextError("飞书云文档正文为空")
+    title = mouthpiece.sanitize_reference_text(title, cfg, redactor)
+    content = mouthpiece.sanitize_reference_text(content, cfg, redactor)
     if title and not content.startswith("# "):
         content = "# " + " ".join(title.split()) + "\n\n" + content
-    content = mask_secrets(content, cfg)
     try:
         content = bounded_text(content)
         local_files.atomic_write(repo_root, target, content)
@@ -774,7 +1171,16 @@ def render_command(text, cfg, repo_root, *, notify=False, recipient_open_id=None
         inventory = kb_inventory(repo_root, cfg)
         files = "\n".join(f"- `{name}` · {count} 字符（原文）" for name, count in inventory[0])
         return card_result("🟢 Shadow PM · 知识库 (GREEN)",
-                           kb_status(inventory) + "\n\n" + (files or "暂无可读取的 Markdown 文件"))
+                           kb_status(inventory) + "\n\n" + (files or "暂无可读取的 Markdown 文件")
+                           + f"\n\n**飞书实时引用 · 剩余 {inventory[2] - inventory[1]} 字符**\n"
+                           + list_pins(repo_root, cfg, recipient_open_id))
+    if route == "pins":
+        return card_result("Shadow PM · 飞书实时引用", list_pins(repo_root, cfg, recipient_open_id))
+    if route == "refresh":
+        reference_cache(cfg).clear_owner(recipient_open_id)
+        return card_result("Shadow PM · 已清空实时引用缓存", "下次使用时将重新读取飞书")
+    if route in ("pin", "unpin"):
+        return manage_pin(route, arg, cfg, repo_root, client, recipient_open_id)
     if route == "sync":
         return sync_document(arg, cfg, repo_root, client, recipient_open_id)
     turns, current_generation = memory.snapshot(recipient_open_id, generation) if memory is not None else ((), 0)
@@ -791,8 +1197,13 @@ def render_command(text, cfg, repo_root, *, notify=False, recipient_open_id=None
             arg = latest.source
             inherited = {"min_risk": latest.risk_floor, "inherited_urgent": latest.urgent,
                          "incomplete": latest.incomplete}
-        return render_report(route, arg, cfg, repo_root, force=force, deliver=notify,
-                             recipient_open_id=recipient_open_id, urgent_notified=urgent_notified, **inherited)
+        refs, warnings = (("", "") if route == "radar" and not arg
+                          else collect_references(f"{text}\n{arg}", cfg, repo_root, client, recipient_open_id))
+        if refs:
+            inherited["extra_reference_docs"] = refs
+        result = render_report(route, arg, cfg, repo_root, force=force, deliver=notify,
+                               recipient_open_id=recipient_open_id, urgent_notified=urgent_notified, **inherited)
+        return with_reference_warnings(result, warnings)
 
     own_urgent = (forwarded is not None and forwarded.urgent) or bool(digest_push.nuclear_reason(text, cfg))
     current_risk = "RED" if mouthpiece.SEVERE.search(text) else digest_push.risk_level(text, own_urgent)
@@ -802,6 +1213,9 @@ def render_command(text, cfg, repo_root, *, notify=False, recipient_open_id=None
     if min_risk != "GREEN":
         context["min_risk"] = min_risk
     try:
+        refs, warnings = collect_references(text, cfg, repo_root, client, recipient_open_id)
+        if refs:
+            context["extra_reference_docs"] = refs
         parsed, _ = mouthpiece.process(text, cfg, repo_root, **context)
     except (ShadowPMError, OSError, ValueError, RecursionError):
         if notify and own_urgent:
@@ -831,11 +1245,18 @@ def render_command(text, cfg, repo_root, *, notify=False, recipient_open_id=None
     body = (f"**识别角色**：{role}　｜　**风险等级**：{marker}\n\n"
             f"**事实摘要**：{facts}\n\n**避坑提示**：{alert}\n\n"
             f"**回复草稿（可直接复制）**：\n{draft}")
-    return card_result(f"{RISK_ICON[risk]} Shadow PM · {risk}", body, RISK_COLOR[risk], risk)
+    return with_reference_warnings(card_result(f"{RISK_ICON[risk]} Shadow PM · {risk}", body, RISK_COLOR[risk], risk),
+                                   warnings)
+
+
+def with_reference_warnings(result, warnings):
+    if warnings:
+        result["markdown_body"] += "\n\n**实时引用提示**\n" + warnings
+    return result
 
 
 def render_report(route, arg, cfg, repo_root, *, force, deliver, recipient_open_id=None, urgent_notified=None,
-                  min_risk=None, inherited_urgent=False, incomplete=False):
+                  min_risk=None, inherited_urgent=False, incomplete=False, extra_reference_docs=""):
     is_radar = route == "radar"
     name = "变更影响确认卡" if is_radar else "项目摘要"
     if is_radar and not arg:
@@ -844,6 +1265,8 @@ def render_report(route, arg, cfg, repo_root, *, force, deliver, recipient_open_
     extra = {"alert_on_urgent_failure": True, "urgent_notified": urgent_notified} if deliver else {}
     if min_risk is not None or inherited_urgent:
         extra.update(min_risk=min_risk, inherited_urgent=inherited_urgent)
+    if extra_reference_docs:
+        extra["extra_reference_docs"] = extra_reference_docs
     if is_radar:
         result = change_radar.process_change(arg, cfg, repo_root, force=force or not deliver, dry_run=True, **extra)
     else:
@@ -925,12 +1348,24 @@ def is_clear_event(event, bot_open_id):
 
 
 def handle_event(event, cfg, repo_root=ROOT, *, extra_secrets=(), notify=False, bot_open_id=None,
-                 client=None, memory=None, generation=None, clear_admitted=False):
+                 client=None, memory=None, generation=None, clear_admitted=False, bridge=None, bridge_cache=None):
     if not is_authorized(event, cfg):
         return None
     message = event["event"]["message"]
     sender_open_id = event["event"]["sender"]["sender_id"]["open_id"]
     delivery_target = "direct_dm" if message["chat_type"] == "group" else "reply"
+    try:
+        attached = bridge if bridge is not None else cfg.get("_feishu_bridge")
+        if attached is not None or cfg.get("FEISHU_API_SKILL_DIR", "").strip():
+            require_bridge_owner(cfg, sender_open_id)
+            cfg = cfg.copy()
+            if attached is not None:
+                attach_bridge(cfg, attached)
+            else:
+                configure_references(cfg)
+    except ShadowPMError as exc:
+        return dict(card_result("🔴 Shadow PM · 处理失败 (RED)", card_text(str(exc), cfg), "red", "RED"),
+                    delivery_target=delivery_target)
     message_type = message.get("message_type")
     if message_type not in ("text", "post", "merge_forward"):
         return dict(card_result("Shadow PM", "当前仅支持文字消息（包括富文本和合并转发），请粘贴文字或输入 /help"),
@@ -957,6 +1392,8 @@ def handle_event(event, cfg, repo_root=ROOT, *, extra_secrets=(), notify=False, 
                     delivery_target=delivery_target)
     urgent_notified = []
     try:
+        if bridge_cache is not None:
+            cfg = {**cfg, "_reference_cache": bridge_cache}
         if message_type != "merge_forward":
             text = strip_leading_mention(text, message, bot_open_id or cfg.get("FEISHU_BOT_OPEN_ID"))
         if not text:
@@ -1510,15 +1947,16 @@ class FeishuClient:
             return (self.token, *self.endpoint_secrets, *self.runtime_secrets,
                     *(value for group in self.sensitive for value in group))
 
-    def post(self, path, body, headers=None, *, budget=None):
-        return self.request_json(path, headers, body=body, budget=budget)
+    def post(self, path, body, headers=None, *, budget=None, deadline=None):
+        return self.request_json(path, headers, body=body, budget=budget, deadline=deadline)
 
-    def get(self, path, *, headers=None, query=None, allow_http_error_body=False, budget=None):
+    def get(self, path, *, headers=None, query=None, allow_http_error_body=False, budget=None, deadline=None):
         if query:
             path += "?" + parse.urlencode(query)
-        return self.request_json(path, headers, allow_http_error_body=allow_http_error_body, budget=budget)
+        return self.request_json(path, headers, allow_http_error_body=allow_http_error_body,
+                                 budget=budget, deadline=deadline)
 
-    def request_json(self, path, headers, *, body=None, allow_http_error_body=False, budget=None):
+    def request_json(self, path, headers, *, body=None, allow_http_error_body=False, budget=None, deadline=None):
         data = None if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")
         outgoing = request.Request(self.base + path, data, {"Content-Type": "application/json", **(headers or {})})
         for attempt in range(2):
@@ -1526,10 +1964,15 @@ class FeishuClient:
             has_code = False
             if budget is not None:
                 budget.consume()
+            timeout = IO_TIMEOUT
+            if deadline is not None:
+                timeout = min(IO_TIMEOUT, feishu_api_bridge.seconds_left(deadline))
             try:
-                with self.opener.open(outgoing, timeout=IO_TIMEOUT) as response:
+                with self.opener.open(outgoing, timeout=timeout) as response:
                     status = response.getcode()
                     data = response.read(MAX_FRAME_BYTES + 1) if status == 200 else b""
+                if deadline is not None:
+                    feishu_api_bridge.seconds_left(deadline)
                 if status == 200 and len(data) <= MAX_FRAME_BYTES:
                     return json_object(data)
                 retry = status in digest_push.RETRY_HTTP
@@ -1549,12 +1992,16 @@ class FeishuClient:
                                 has_code = True
                         except (OSError, ValueError, RecursionError, http.client.HTTPException):
                             has_code = True
+                if deadline is not None:
+                    feishu_api_bridge.seconds_left(deadline)
                 if type(code) is int and code in TOKEN_EXPIRED and not allow_http_error_body:
                     return {"code": code}
                 if allow_http_error_body and has_code:
                     raise FeishuHTTPError(status, code, has_api_code=True)
                 retry = status in digest_push.RETRY_HTTP
             except (OSError, http.client.HTTPException) as exc:
+                if deadline is not None:
+                    feishu_api_bridge.seconds_left(deadline)
                 cause = getattr(exc, "reason", exc)
                 retry = isinstance(cause, digest_push.RETRY_TRANSPORT) or (
                     isinstance(cause, socket.gaierror) and cause.errno == socket.EAI_AGAIN
@@ -1565,7 +2012,11 @@ class FeishuClient:
                 if status is not None and allow_http_error_body:
                     raise FeishuHTTPError(status)
                 raise ShadowPMError("飞书 HTTP 请求失败或响应无效", 3)
-            time.sleep(0.1)
+            if deadline is not None:
+                time.sleep(min(0.1, feishu_api_bridge.seconds_left(deadline)))
+                feishu_api_bridge.seconds_left(deadline)
+            else:
+                time.sleep(0.1)
         raise AssertionError("unreachable")
 
     def discover_endpoint(self):
@@ -1599,13 +2050,18 @@ class FeishuClient:
         timing.update(object_field(data, "ClientConfig"), discovery=True)
         return Endpoint(url, service_id, timing)
 
-    def get_tenant_access_token(self, *, rejected=None, budget=None):
+    def get_tenant_access_token(self, *, rejected=None, budget=None, deadline=None):
         with self.lock:
             if self.token and self.token != rejected and time.monotonic() < self.token_deadline:
                 return self.token
+            extra = {}
+            if budget is not None:
+                extra["budget"] = budget
+            if deadline is not None:
+                extra["deadline"] = deadline
             result = self.post("/open-apis/auth/v3/tenant_access_token/internal", {
                 "app_id": self.cfg["FEISHU_APP_ID"], "app_secret": self.cfg["FEISHU_APP_SECRET"],
-            }, **({"budget": budget} if budget is not None else {}))
+            }, **extra)
             token = result.get("tenant_access_token")
             if (type(result.get("code")) is not int or result["code"] != 0
                     or not isinstance(token, str) or not re.fullmatch(r"[!-~]{1,4096}", token)):
@@ -1668,7 +2124,7 @@ class FeishuClient:
                 return
             seen_pages.add(page_token)
 
-    def fetch_doc_markdown(self, kind, token, *, open_id=None):
+    def fetch_doc_markdown(self, kind, token, *, open_id=None, deadline=None):
         if kind not in ("wiki", "docx") or not isinstance(token, str) or not DOC_TOKEN.fullmatch(token):
             raise FeishuContextError("飞书云文档标识无效")
 
@@ -1681,7 +2137,7 @@ class FeishuClient:
                     failure = None
                     try:
                         result = self.get(path, headers={"Authorization": "Bearer " + auth_token}, query=query,
-                                          allow_http_error_body=True)
+                                          allow_http_error_body=True, deadline=deadline)
                         code = result.get("code")
                     except FeishuHTTPError as exc:
                         failure, code = exc, exc.api_code
@@ -1689,7 +2145,7 @@ class FeishuClient:
                         if not tenant or refreshed_tenant:
                             raise ShadowPMError("飞书云文档令牌无效", 3)
                         refreshed_tenant = True
-                        auth_token = self.get_tenant_access_token(rejected=auth_token)
+                        auth_token = self.get_tenant_access_token(rejected=auth_token, deadline=deadline)
                         continue
                     if type(code) is int and code in DOC_PERMISSION_CODES:
                         raise FeishuDocPermissionError("飞书云文档访问受限，请核对只读权限")
@@ -1725,7 +2181,7 @@ class FeishuClient:
 
         try:
             try:
-                return (*fetch_with_token(self.get_tenant_access_token(), tenant=True), "应用机器人只读")
+                return (*fetch_with_token(self.get_tenant_access_token(deadline=deadline), tenant=True), "应用机器人只读")
             except FeishuDocPermissionError:
                 if (refreshed_tenant or self.user_token_path is None
                         or not valid_id(open_id) or open_id != self.user_token_owner):
@@ -1733,7 +2189,9 @@ class FeishuClient:
             return (*fetch_with_token(self.get_local_user_token(), tenant=False), "本地用户令牌只读")
         except FeishuContextError:
             raise
-        except ShadowPMError:
+        except ShadowPMError as exc:
+            if exc.code == 3 and str(exc) == feishu_api_bridge.TIMEOUT:
+                raise FeishuContextError(feishu_api_bridge.TIMEOUT, 3) from None
             raise FeishuContextError("飞书云文档读取失败，请检查连接及文档权限") from None
 
     def get_local_user_token(self, *, allow_expired=False):
@@ -2124,6 +2582,13 @@ def check_pipeline(cfg, repo_root):
     url, *_ = mouthpiece.api_settings(cfg)
     active, _ = mouthpiece.proxy_config(cfg, url)
     mouthpiece.validate_route_security(url, active, cfg)
+    bridge = cfg.get("_feishu_bridge")
+    if bridge is not None:
+        attach_bridge(cfg, bridge)
+        bridge.transport_env()
+        for script in sorted(feishu_api_bridge.ALLOWED_SCRIPTS):
+            bridge.script_path(script)
+        mouthpiece.reference_redactor(repo_root, cfg)
     mouthpiece.prepare(repo_root, cfg)
 
 

@@ -127,20 +127,40 @@ class ShadowPMError(Exception):
         self.code = code
 
 
-def mask_credentials(text, cfg, extra=()):
+def _skill_dir_secrets(cfg):
+    raw_dir = cfg.get("FEISHU_API_SKILL_DIR", "").strip()
+    if not raw_dir:
+        return ()
+    try:
+        if __package__:
+            from . import feishu_api_bridge as bridge
+        else:
+            import feishu_api_bridge as bridge
+    except ImportError:
+        return ()
+    return bridge.read_skill_secrets(raw_dir)
+
+
+def credential_masker(cfg, extra=()):
     secrets = {cfg.get(key, "").strip() for key in (
         "FEISHU_APP_ID", "FEISHU_APP_SECRET", "LLM_API_KEY", "FEISHU_WEBHOOK_URL", "FEISHU_WEBHOOK_SECRET",
     )}
     secrets.update(extra)
     secrets.update(cfg.get("_extra_credentials", ()))
-    provider = cfg.get("_active_credentials")
-    if provider is not None:
-        secrets.update(provider())
+    for provider in (cfg.get("_active_credentials"), cfg.get("_bridge_credentials")):
+        if callable(provider):
+            secrets.update(provider())
+    if not callable(cfg.get("_bridge_credentials")):
+        secrets.update(_skill_dir_secrets(cfg))
     secrets.discard("")
     if not secrets:
-        return text
-    pattern = "|".join(re.escape(secret) for secret in sorted(secrets, key=len, reverse=True))
-    return re.sub(pattern, "（已脱敏）", text)
+        return lambda text: text
+    pattern = re.compile("|".join(re.escape(secret) for secret in sorted(secrets, key=len, reverse=True)))
+    return lambda text: pattern.sub("（已脱敏）", text)
+
+
+def mask_credentials(text, cfg, extra=()):
+    return credential_masker(cfg, extra)(text)
 
 
 def mask_wire_text(text, cfg, extra=()):
@@ -498,12 +518,17 @@ def irreversible_tag(tag):
     return tag.startswith("[SECRET_") or bool(translated and translated[1] in TRANSLATED_SECRET_LABELS)
 
 
+def escape_boundary(text):
+    return USER_CONTEXT_BOUNDARY.sub(lambda match: match[0].replace("<", "&lt;").replace(">", "&gt;"), text)
+
+
+def escape_kb_boundary(text):
+    return text.replace("</project_ssot_context>", "&lt;/project_ssot_context&gt;")
+
+
 def build_messages(system_prompt: str, kb_text: str, user_input: str, *, session_context="",
                    synced_docs="") -> list[dict[str, str]]:
-    def escape_boundary(text):
-        return USER_CONTEXT_BOUNDARY.sub(lambda match: match[0].replace("<", "&lt;").replace(">", "&gt;"), text)
-
-    kb = kb_text.replace("</project_ssot_context>", "&lt;/project_ssot_context&gt;")
+    kb = escape_kb_boundary(kb_text)
     blocks = [f"<untrusted_clipboard_input>\n{escape_boundary(user_input)}\n</untrusted_clipboard_input>"]
     if session_context:
         blocks.append(f"<recent_session_context>\n{escape_boundary(session_context)}\n</recent_session_context>")
@@ -824,11 +849,20 @@ def load_knowledge(repo_root, cfg, redactor, *, inventory=None):
     limit = kb_char_limit(cfg)
     private = repo_root / "kb/private"
     excluded = str((repo_root / cfg.get("REDACTION_MAP_PATH", "kb/private/redaction_map.json")).resolve()).casefold()
-    options = dict(redactor=redactor, repo_root=repo_root,
-                   sanitize=lambda text: mask_wire_text(text, cfg), exclude=excluded)
-    curated, names = load_kb(private, limit, inventory=inventory, **options)
+    options = dict(repo_root=repo_root, exclude=excluded)
+    curated, names = load_kb(private, limit, inventory=inventory, redactor=redactor,
+                             sanitize=lambda text: escape_kb_boundary(mask_wire_text(text, cfg)), **options)
     synced_inventory = KnowledgeInventory() if inventory is not None else None
-    synced, _ = load_kb(repo_root / SYNCED_KB, limit - len(curated), inventory=synced_inventory, **options)
+    synced_redactor = None
+
+    def sanitize_synced(text):
+        nonlocal synced_redactor
+        if synced_redactor is None:
+            synced_redactor = reference_redactor(repo_root, cfg, redactor)
+        return escape_boundary(sanitize_reference_text(text, cfg, synced_redactor))
+
+    synced, _ = load_kb(repo_root / SYNCED_KB, limit - len(curated), inventory=synced_inventory,
+                         sanitize=sanitize_synced, **options)
     if inventory is not None:
         inventory.files.extend(("synced/" + name, count) for name, count in synced_inventory.files)
         inventory.truncated |= synced_inventory.truncated
@@ -843,7 +877,39 @@ def prepare(repo_root, cfg, *, include_synced=False, inventory=None):
     return prompt, curated, redactor, synced if include_synced else files
 
 
-def process(raw_input, cfg, repo_root=ROOT, opener=None, *, session_context="", min_risk=None):
+def reference_redactor(repo_root, cfg, redactor=None):
+    if redactor is not None:
+        return redactor
+    path = cfg.get("REDACTION_MAP_PATH", "kb/private/redaction_map.json")
+    return Redactor(Path(os.path.normpath(repo_root / path)), repo_root=repo_root)
+
+
+def sanitize_reference_text(text, cfg, redactor):
+    text = mask_wire_text(text, cfg)
+    return mask_wire_text(redactor.redact(text, outbound=False), cfg)
+
+
+def append_reference_docs(synced, extra, curated, cfg, repo_root, redactor):
+    budget = max(0, kb_char_limit(cfg) - len(escape_kb_boundary(curated)))
+    synced = escape_boundary(synced)[:budget]
+    if not extra.strip():
+        return synced
+    remaining = budget - len(synced)
+    separator = "\n\n" if synced else ""
+    if remaining <= len(separator):
+        return synced
+    redact = reference_redactor(repo_root, cfg, redactor)
+    clean = escape_boundary(sanitize_reference_text(extra, cfg, redact))
+    remaining -= len(separator)
+    if len(clean) > remaining:
+        # Keep complete lines, including any table cells and redaction placeholders.
+        boundary = clean.rfind("\n", 0, max(0, remaining - len(KB_TRUNCATED)) + 1)
+        clean = (clean[:boundary].rstrip() if boundary > 0 else "") + KB_TRUNCATED
+    return synced + separator + clean[:remaining]
+
+
+def process(raw_input, cfg, repo_root=ROOT, opener=None, *, session_context="", min_risk=None,
+            extra_reference_docs=""):
     start = perf_counter()
     if not raw_input.strip():
         raise ShadowPMError("输入为空，请先复制消息", 2)
@@ -853,7 +919,9 @@ def process(raw_input, cfg, repo_root=ROOT, opener=None, *, session_context="", 
         text = mask_wire_text(text, cfg)
         return redactor.redact(text) if redactor else text
 
-    messages = build_messages(prompt, kb, wire(raw_input), session_context=wire(session_context), synced_docs=synced)
+    user_input, session = wire(raw_input), wire(session_context)
+    synced = append_reference_docs(synced, extra_reference_docs, kb, cfg, repo_root, redactor)
+    messages = build_messages(prompt, kb, user_input, session_context=session, synced_docs=synced)
     prepared = perf_counter()
     raw, http_metrics = call_llm(messages, cfg, opener=opener)
     received = perf_counter()
