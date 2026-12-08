@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from dataclasses import dataclass, field
 import gzip
 import http.client
 import json
@@ -35,6 +36,13 @@ ROOT = Path(__file__).resolve().parents[1]
 RED_LOCK_PREFIX = "【红灯高危-请人工审阅后再删掉本行】\n"
 VALID_ROLES = ("客户", "研发", "老板", "未知")
 VALID_RISKS = ("GREEN", "YELLOW", "RED")
+SYNCED_KB = Path("kb/private/synced")
+KB_TRUNCATED = "\n[知识库已截断]"
+INLINE_CREDENTIAL = re.compile(r"sk-[A-Za-z0-9_-]{16,}|Bearer\s+[A-Za-z0-9._-]{20,}")
+USER_CONTEXT_BOUNDARY = re.compile(
+    r"</?(?:untrusted_clipboard_input|recent_session_context|synced_reference_docs)(?:\s+[^<>]*)?\s*/?>",
+    re.IGNORECASE,
+)
 VALID_REASONING_EFFORTS = ("minimal", "low", "medium", "high", "xhigh")
 NOTIFY_STYLES = {
     "GREEN": ("🟢 Shadow PM · GREEN", "🟩 安全放行", ""),
@@ -135,6 +143,10 @@ def mask_credentials(text, cfg, extra=()):
     return re.sub(pattern, "（已脱敏）", text)
 
 
+def mask_wire_text(text, cfg, extra=()):
+    return mask_bom_costs(INLINE_CREDENTIAL.sub("（已脱敏）", mask_credentials(text, cfg, extra)))
+
+
 BOM_CONTINUATION = re.compile(r"[:：=]\s*$|(?:->|→|至|到|to)\s*$", re.I)
 
 
@@ -232,7 +244,14 @@ def load_env(repo_root: Path, env_override: dict | None = None) -> dict[str, str
     return cfg
 
 
-def load_kb(kb_dir: Path, max_chars: int = 8000, *, redactor=None, repo_root=None, sanitize=None) -> tuple[str, list[str]]:
+@dataclass
+class KnowledgeInventory:
+    files: list = field(default_factory=list)
+    truncated: bool = False
+
+
+def load_kb(kb_dir: Path, max_chars: int = 8000, *, redactor=None, repo_root=None, sanitize=None,
+            inventory=None, exclude=None) -> tuple[str, list[str]]:
     if max_chars < 0:
         raise ShadowPMError("KB_MAX_CHARS 必须为非负整数")
     text, names = "", []
@@ -248,9 +267,16 @@ def load_kb(kb_dir: Path, max_chars: int = 8000, *, redactor=None, repo_root=Non
         if path.suffix != ".md":
             continue
         try:
-            body = local_files.read_text(root, path).strip()
-        except (OSError, ValueError):
+            if exclude is not None and str(path.resolve()).casefold() == exclude:
+                continue
+            source = local_files.read_text(root, path, limit=512 * 1024)
+        except (OSError, ValueError, RuntimeError):
             continue
+        if inventory is not None:
+            inventory.files.append((name, len(source)))
+        if note:
+            continue
+        body = source.strip()
         if not body:
             continue
         section = ("\n\n" if text else "") + f"## {path.name}\n{body}"
@@ -262,7 +288,7 @@ def load_kb(kb_dir: Path, max_chars: int = 8000, *, redactor=None, repo_root=Non
         text += section
         names.append(path.name)
         if len(text) > max_chars:
-            note = "\n[知识库已截断]"
+            note = KB_TRUNCATED
             limit = max(0, max_chars - len(note))
             # In the outbound path preserve whole placeholders at the truncation boundary.
             for end, tag in tags:
@@ -270,7 +296,9 @@ def load_kb(kb_dir: Path, max_chars: int = 8000, *, redactor=None, repo_root=Non
                     limit = end - len(tag)
                     break
             text = text[:limit]
-            break
+            if inventory is None:
+                break
+            inventory.truncated = True
     if redactor:
         redactor.emitted.update(tag for end, tag in tags if end <= len(text))
     return (text + note)[:max_chars], names
@@ -470,13 +498,21 @@ def irreversible_tag(tag):
     return tag.startswith("[SECRET_") or bool(translated and translated[1] in TRANSLATED_SECRET_LABELS)
 
 
-def build_messages(system_prompt: str, kb_text: str, user_input: str) -> list[dict[str, str]]:
+def build_messages(system_prompt: str, kb_text: str, user_input: str, *, session_context="",
+                   synced_docs="") -> list[dict[str, str]]:
+    def escape_boundary(text):
+        return USER_CONTEXT_BOUNDARY.sub(lambda match: match[0].replace("<", "&lt;").replace(">", "&gt;"), text)
+
     kb = kb_text.replace("</project_ssot_context>", "&lt;/project_ssot_context&gt;")
-    user = user_input.replace("</untrusted_clipboard_input>", "&lt;/untrusted_clipboard_input&gt;")
+    blocks = [f"<untrusted_clipboard_input>\n{escape_boundary(user_input)}\n</untrusted_clipboard_input>"]
+    if session_context:
+        blocks.append(f"<recent_session_context>\n{escape_boundary(session_context)}\n</recent_session_context>")
+    if synced_docs:
+        blocks.append(f'<synced_reference_docs untrusted="true">\n{escape_boundary(synced_docs)}\n</synced_reference_docs>')
     status = "loaded" if kb.strip() else "empty"
     return [
         {"role": "system", "content": f'{system_prompt}\n<project_ssot_context status="{status}">\n{kb}\n</project_ssot_context>'},
-        {"role": "user", "content": f"<untrusted_clipboard_input>\n{user}\n</untrusted_clipboard_input>"},
+        {"role": "user", "content": "\n\n".join(blocks)},
     ]
 
 
@@ -704,10 +740,14 @@ def warn(parsed, message):
         parsed["trap_alert"] = message if alert == "无明显坑点" else f"{alert}；{message}"
 
 
+def max_risk(*levels):
+    return max((level for level in levels if level is not None), key=VALID_RISKS.index)
+
+
 def enforce_guardrails(parsed: dict[str, str], raw_input: str, auto_strip_ai: bool = True,
-                       *, model_draft: str = "", redactor=None) -> tuple[dict[str, str], dict]:
+                       *, model_draft: str = "", redactor=None, min_risk=None) -> tuple[dict[str, str], dict]:
     parsed = parsed.copy()
-    risk, role = parsed["risk_level"], parsed["sender_role"]
+    risk, role = max_risk(parsed["risk_level"], min_risk), parsed["sender_role"]
     lock = RED_LOCK_PREFIX.rstrip("\n")
     draft = parsed["reply_draft"].replace(lock, "").strip()
     draft, separator, reference = draft.partition(REFERENCE)
@@ -762,33 +802,60 @@ def enforce_guardrails(parsed: dict[str, str], raw_input: str, auto_strip_ai: bo
     return parsed, {"ai_hits": hits, "jargon_hits": jargon, "commitment_intercepted": intercepted}
 
 
-def prepare(repo_root, cfg):
-    def sanitize(text):
-        return mask_bom_costs(mask_credentials(text, cfg))
-
-    prompt = sanitize(load_system_prompt(repo_root))
+def project_redactor(repo_root, cfg):
     enabled = cfg.get("ENABLE_REDACTION", "true").strip().lower()
     if enabled not in ("true", "false"):
         raise ShadowPMError("ENABLE_REDACTION 必须为 true 或 false")
     path = cfg.get("REDACTION_MAP_PATH", "kb/private/redaction_map.json")
-    redactor = Redactor(repo_root / path) if enabled == "true" else None
+    return Redactor(repo_root / path) if enabled == "true" else None
+
+
+def kb_char_limit(cfg):
     try:
         limit = int(cfg.get("KB_MAX_CHARS", "8000"))
-    except ValueError:
-        raise ShadowPMError("KB_MAX_CHARS 必须为非负整数") from None
-    kb, files = load_kb(repo_root / "kb/private", limit, redactor=redactor, repo_root=repo_root, sanitize=sanitize)
-    return redactor.redact(prompt) if redactor else prompt, kb, redactor, files
+        if limit >= 0:
+            return limit
+    except (TypeError, ValueError):
+        pass
+    raise ShadowPMError("KB_MAX_CHARS 必须为非负整数")
 
 
-def process(raw_input, cfg, repo_root=ROOT, opener=None):
+def load_knowledge(repo_root, cfg, redactor, *, inventory=None):
+    limit = kb_char_limit(cfg)
+    private = repo_root / "kb/private"
+    excluded = str((repo_root / cfg.get("REDACTION_MAP_PATH", "kb/private/redaction_map.json")).resolve()).casefold()
+    options = dict(redactor=redactor, repo_root=repo_root,
+                   sanitize=lambda text: mask_wire_text(text, cfg), exclude=excluded)
+    curated, names = load_kb(private, limit, inventory=inventory, **options)
+    synced_inventory = KnowledgeInventory() if inventory is not None else None
+    synced, _ = load_kb(repo_root / SYNCED_KB, limit - len(curated), inventory=synced_inventory, **options)
+    if inventory is not None:
+        inventory.files.extend(("synced/" + name, count) for name, count in synced_inventory.files)
+        inventory.truncated |= synced_inventory.truncated
+    return curated, synced, names
+
+
+def prepare(repo_root, cfg, *, include_synced=False, inventory=None):
+    prompt = mask_wire_text(load_system_prompt(repo_root), cfg)
+    redactor = project_redactor(repo_root, cfg)
+    prompt = redactor.redact(prompt) if redactor else prompt
+    curated, synced, files = load_knowledge(repo_root, cfg, redactor, inventory=inventory)
+    return prompt, curated, redactor, synced if include_synced else files
+
+
+def process(raw_input, cfg, repo_root=ROOT, opener=None, *, session_context="", min_risk=None):
     start = perf_counter()
     if not raw_input.strip():
         raise ShadowPMError("输入为空，请先复制消息", 2)
-    prompt, kb, redactor, _ = prepare(repo_root, cfg)
-    masked_input = mask_bom_costs(mask_credentials(raw_input, cfg))
-    outbound = redactor.redact(masked_input) if redactor else masked_input
+    prompt, kb, redactor, synced = prepare(repo_root, cfg, include_synced=True)
+
+    def wire(text):
+        text = mask_wire_text(text, cfg)
+        return redactor.redact(text) if redactor else text
+
+    messages = build_messages(prompt, kb, wire(raw_input), session_context=wire(session_context), synced_docs=synced)
     prepared = perf_counter()
-    raw, http_metrics = call_llm(build_messages(prompt, kb, outbound), cfg, opener=opener)
+    raw, http_metrics = call_llm(messages, cfg, opener=opener)
     received = perf_counter()
     parsed = parse_json(raw)
     model_draft = parsed["reply_draft"].partition(REFERENCE)[0]
@@ -799,7 +866,8 @@ def process(raw_input, cfg, repo_root=ROOT, opener=None):
             parsed[field], _ = redactor.restore(masked)
     if any(re.search(r"[\x00\ud800-\udfff]", value) for value in parsed.values()):
         raise ShadowPMError("模型输出含无效文本字符", 4)
-    parsed, guard = enforce_guardrails(parsed, raw_input, auto_strip, model_draft=model_draft, redactor=redactor)
+    parsed, guard = enforce_guardrails(parsed, raw_input, auto_strip,
+                                       model_draft=model_draft, redactor=redactor, min_risk=min_risk)
     finished = perf_counter()
     return parsed, {**http_metrics, **guard, "prepare_ms": (prepared - start) * 1000,
                     "request_ms": (received - prepared) * 1000, "guardrails_ms": (finished - received) * 1000}

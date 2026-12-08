@@ -180,7 +180,7 @@ mask_bom_costs = mouthpiece.mask_bom_costs
 
 
 def wire_text(text, redactor, cfg):
-    text = mask_bom_costs(mask_credentials(text, cfg))
+    text = mouthpiece.mask_wire_text(text, cfg)
     return redactor.redact(text) if redactor is not None else text
 
 
@@ -654,7 +654,7 @@ def decode_event_input(data):
 
 def run_digest(cfg, repo_root=ROOT, *, event_text=None, now=None, slot="morning", since_hours=24,
                force=False, local=False, dry_run=False, opener=None, preview_quiet_inbox=True,
-               alert_on_urgent_failure=False, urgent_notified=None):
+               alert_on_urgent_failure=False, urgent_notified=None, min_risk=None, inherited_urgent=False):
     started_at = now or datetime.now()
     off_hours = is_off_hours(started_at, cfg)
     scheduled = event_text is None
@@ -662,8 +662,8 @@ def run_digest(cfg, repo_root=ROOT, *, event_text=None, now=None, slot="morning"
         event_text = decode_event_input(event_text.encode("utf-8"))
     progress, actions, warnings = collect_progress(repo_root, started_at, since_hours) if scheduled else (event_text.strip(), [], [])
     raw_text = "\n".join([progress, *(row for row, _, _ in actions)]).strip()
-    urgent = bool(nuclear_reason(raw_text, cfg))
-    risk = risk_level(raw_text, urgent)
+    urgent = inherited_urgent or bool(nuclear_reason(raw_text, cfg))
+    risk = mouthpiece.max_risk(risk_level(raw_text, urgent), min_risk)
     title = "项目摘要"
     compile_now = not off_hours or force or urgent or dry_run
     claim = scheduled and (not off_hours or force) and not dry_run
