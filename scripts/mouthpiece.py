@@ -55,7 +55,8 @@ INTERNAL_ATTRIBUTION = re.compile(
 )
 SEVERE = re.compile(
     r"违约函|解约|律师函|索赔|拒付|追责|修改合同|变更验收标准|换[^。\n]*芯片[^。\n]*总价不变"
-    r"|BOM[^。\n]*成本|(?:正式|合同)交付日期(?:改为|调整|变更)|产线停|停线|起火"
+    r"|BOM[^。\n]*成本|\bBOM[ \t]+(?:(?:procurement|unit|total)[ \t]+)*(?:costs?|prices?)\b"
+    r"|(?:正式|合同)交付日期(?:改为|调整|变更)|产线停|停线|起火"
     r"|冒烟(?!\s*测试)|烧毁|断产|(?<![A-Z0-9])P0(?![0-9])"
     r"|停项|罢工|停工|不干了|换供应商", re.I,
 )
@@ -84,19 +85,26 @@ TRANSLATED_TAG = re.compile(
     r"(?:[A-Z0-9_\u4e00-\u9fff]+)?"
 )
 TRANSLATED_SECRET_LABELS = frozenset("密钥 底价 内网IP 成本 单价 报价 机密 保密 凭证 令牌 密码".split())
+BOM_CURRENCY = r"(?:US\$|[¥￥$＄€£]|(?:USD|EUR|CNY|RMB|GBP|JPY)(?![A-Za-z]))"
+BOM_EN_PRICE = r"(?:(?:procurement|unit|total)[ \t]+)*(?:costs?|pric(?:e|es|ing)|quotes?)\b|total\b"
+BOM_NAME = r"(?<![A-Za-z])[BＢ][OＯ][MＭ](?![A-Za-z])"
 BOM_CLAUSE = re.compile(
-    r"(?<![A-Za-z])[BＢ][OＯ][MＭ][ \t]*(?:(?:的|物料|总|成本|清单)[ \t]*)?"
-    r"(?:底价|成本|报价|单价|总价|价格|(?=[:：=]?[ \t]*(?:[¥￥]|RMB|[0-9０-９零〇一二两三四五六七八九十百千万亿壹贰叁肆伍陆柒捌玖拾佰仟])))"
+    rf"(?:{BOM_NAME}[ \t]*(?:(?:的|物料|总|成本|清单)[ \t]*)?"
+    rf"(?:底价|成本|报价|单价|总价|价格|{BOM_EN_PRICE}"
+    rf"|(?=[:：=]?[ \t]*(?:{BOM_CURRENCY}|[0-9０-９零〇一二两三四五六七八九十百千万亿壹贰叁肆伍陆柒捌玖拾佰仟])))"
+    r"|(?<![A-Za-z])(?:unit|total)[ \t]+(?:costs?|prices?)\b)"
     r"[^。！？!?；;\r\n]*", re.I,
 )
 BOM_TABLE_CUE = re.compile(
-    r"(?:(?<![A-Za-z])BOM(?![A-Za-z])|物料清单|成本表|报价表).{0,24}(?:成本|单价|底价|报价|总价|价格)"
-    r"|(?:成本|单价|底价|报价|总价|价格).{0,24}(?<![A-Za-z])BOM(?![A-Za-z])", re.I,
+    rf"{BOM_NAME}|(?:物料清单|成本表|报价表).{{0,24}}(?:成本|单价|底价|报价|总价|价格)"
+    rf"|(?<![A-Za-z])(?:(?:unit|total)[ \t]+(?:costs?|prices?)\b"
+    rf"|(?:costs?|prices?)\b[ \t]*[(（]?[ \t]*{BOM_CURRENCY})", re.I,
 )
 BOM_AMOUNT = re.compile(
     r"\[[A-Z][A-Z0-9_]*\]"
-    r"|(?:[¥￥]|RMB[ \t]*)?[0-9０-９]+(?:[.,，．][0-9０-９]+)*[ \t]*(?:万元|万|元|块|RMB)?"
-    r"|(?:[¥￥]|RMB[ \t]*)?[零〇一二两三四五六七八九十百千万亿壹贰叁肆伍陆柒捌玖拾佰仟]+(?:点[零〇一二三四五六七八九]+)?[ \t]*(?:万元|万|元|块|RMB)",
+    rf"|(?:{BOM_CURRENCY}[ \t]*)?[0-9０-９]+(?:[.,，．][0-9０-９]+)*(?:[ \t]*(?:万元|万|元|块|{BOM_CURRENCY}))?"
+    rf"|(?:{BOM_CURRENCY}[ \t]*)?[零〇一二两三四五六七八九十百千万亿壹贰叁肆伍陆柒捌玖拾佰仟]+"
+    rf"(?:点[零〇一二三四五六七八九]+)?[ \t]*(?:万元|万|元|块|{BOM_CURRENCY})",
     re.I,
 )
 ENV_MAX_BYTES = 64 * 1024
@@ -111,6 +119,25 @@ class ShadowPMError(Exception):
         self.code = code
 
 
+def mask_credentials(text, cfg, extra=()):
+    secrets = {cfg.get(key, "").strip() for key in (
+        "FEISHU_APP_ID", "FEISHU_APP_SECRET", "LLM_API_KEY", "FEISHU_WEBHOOK_URL", "FEISHU_WEBHOOK_SECRET",
+    )}
+    secrets.update(extra)
+    secrets.update(cfg.get("_extra_credentials", ()))
+    provider = cfg.get("_active_credentials")
+    if provider is not None:
+        secrets.update(provider())
+    secrets.discard("")
+    if not secrets:
+        return text
+    pattern = "|".join(re.escape(secret) for secret in sorted(secrets, key=len, reverse=True))
+    return re.sub(pattern, "（已脱敏）", text)
+
+
+BOM_CONTINUATION = re.compile(r"[:：=]\s*$|(?:->|→|至|到|to)\s*$", re.I)
+
+
 def mask_bom_costs(text: str) -> str:
     def mask_amount(match):
         return match[0] if TAG.fullmatch(match[0]) else "[SECRET_BOM_COST]"
@@ -121,22 +148,42 @@ def mask_bom_costs(text: str) -> str:
     lines = text.splitlines(keepends=True)
     in_bom_table = False
     expect_bom_table = False
+    expect_bom_value = False
     masked = []
     for line in lines:
         stripped = line.strip()
-        is_table_row = stripped.startswith("|")
+        is_table_row = "|" in stripped
         is_sep_row = is_table_row and bool(re.fullmatch(r"[\s|:-]+", stripped))
         if is_table_row and (in_bom_table or expect_bom_table or BOM_TABLE_CUE.search(stripped)):
             in_bom_table = True
             expect_bom_table = False
+            expect_bom_value = False
             line = line if is_sep_row else mask_line(line)
         else:
             in_bom_table = False
             if stripped.startswith("#") and BOM_TABLE_CUE.search(stripped):
                 expect_bom_table = True
+                expect_bom_value = False
             elif stripped:
                 expect_bom_table = False
-            line = BOM_CLAUSE.sub(lambda match: BOM_AMOUNT.sub(mask_amount, match[0]), line)
+            if expect_bom_value and stripped:
+                if BOM_AMOUNT.search(line):
+                    line = mask_line(line)
+                    expect_bom_value = bool(BOM_CONTINUATION.search(stripped))
+                else:
+                    expect_bom_value = False
+            matched_clause = False
+
+            def replace_clause(match):
+                nonlocal matched_clause
+                matched_clause = True
+                return BOM_AMOUNT.sub(mask_amount, match[0])
+
+            line = BOM_CLAUSE.sub(replace_clause, line)
+            if matched_clause and (BOM_CONTINUATION.search(stripped) or "[SECRET_BOM_COST]" not in line):
+                expect_bom_value = True
+            elif not matched_clause and stripped and not expect_bom_value and BOM_TABLE_CUE.search(stripped) and BOM_CONTINUATION.search(stripped):
+                expect_bom_value = True
         masked.append(line)
     return "".join(masked)
 
@@ -185,7 +232,7 @@ def load_env(repo_root: Path, env_override: dict | None = None) -> dict[str, str
     return cfg
 
 
-def load_kb(kb_dir: Path, max_chars: int = 8000, *, redactor=None, repo_root=None) -> tuple[str, list[str]]:
+def load_kb(kb_dir: Path, max_chars: int = 8000, *, redactor=None, repo_root=None, sanitize=None) -> tuple[str, list[str]]:
     if max_chars < 0:
         raise ShadowPMError("KB_MAX_CHARS 必须为非负整数")
     text, names = "", []
@@ -207,6 +254,8 @@ def load_kb(kb_dir: Path, max_chars: int = 8000, *, redactor=None, repo_root=Non
         if not body:
             continue
         section = ("\n\n" if text else "") + f"## {path.name}\n{body}"
+        if sanitize is not None:
+            section = sanitize(section)
         if redactor:
             section, spans = redactor.redact_with_spans(section)
             tags.extend((len(text) + end, section[start:end]) for start, end in spans)
@@ -525,6 +574,8 @@ def call_llm(messages, cfg, opener=None) -> tuple[str, dict]:
         active, _ = proxy_config(cfg, url)
         validate_route_security(url, active, cfg)
         opener = request.build_opener(ConfiguredProxy(active), NoRedirect())
+    messages = [{**message, "content": mask_bom_costs(mask_credentials(message["content"], cfg))}
+                for message in messages]
     payload = {
         "model": model, "messages": messages, "temperature": temperature, "max_tokens": tokens,
         "response_format": {"type": "json_object"},
@@ -712,7 +763,10 @@ def enforce_guardrails(parsed: dict[str, str], raw_input: str, auto_strip_ai: bo
 
 
 def prepare(repo_root, cfg):
-    prompt = load_system_prompt(repo_root)
+    def sanitize(text):
+        return mask_bom_costs(mask_credentials(text, cfg))
+
+    prompt = sanitize(load_system_prompt(repo_root))
     enabled = cfg.get("ENABLE_REDACTION", "true").strip().lower()
     if enabled not in ("true", "false"):
         raise ShadowPMError("ENABLE_REDACTION 必须为 true 或 false")
@@ -722,7 +776,7 @@ def prepare(repo_root, cfg):
         limit = int(cfg.get("KB_MAX_CHARS", "8000"))
     except ValueError:
         raise ShadowPMError("KB_MAX_CHARS 必须为非负整数") from None
-    kb, files = load_kb(repo_root / "kb/private", limit, redactor=redactor, repo_root=repo_root)
+    kb, files = load_kb(repo_root / "kb/private", limit, redactor=redactor, repo_root=repo_root, sanitize=sanitize)
     return redactor.redact(prompt) if redactor else prompt, kb, redactor, files
 
 
@@ -731,11 +785,10 @@ def process(raw_input, cfg, repo_root=ROOT, opener=None):
     if not raw_input.strip():
         raise ShadowPMError("输入为空，请先复制消息", 2)
     prompt, kb, redactor, _ = prepare(repo_root, cfg)
-    masked_input = mask_bom_costs(raw_input)
+    masked_input = mask_bom_costs(mask_credentials(raw_input, cfg))
     outbound = redactor.redact(masked_input) if redactor else masked_input
-    kb_outbound = mask_bom_costs(kb)
     prepared = perf_counter()
-    raw, http_metrics = call_llm(build_messages(prompt, kb_outbound, outbound), cfg, opener=opener)
+    raw, http_metrics = call_llm(build_messages(prompt, kb, outbound), cfg, opener=opener)
     received = perf_counter()
     parsed = parse_json(raw)
     model_draft = parsed["reply_draft"].partition(REFERENCE)[0]

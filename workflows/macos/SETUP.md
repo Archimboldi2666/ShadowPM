@@ -90,3 +90,37 @@ python3 scripts/mouthpiece.py --check
    gh pr diff 42 | python3 scripts/change_radar.py --stdin --dry-run
    python3 scripts/change_radar.py kb/private/changes/ecn-01.md
    ```
+
+## 7. 可选扩展：飞书自建应用双向对话机器人（WebSocket 长连接）
+
+> 若希望直接在**飞书个人单人群**或**机器人单聊**里发消息并秒收彩色风控卡片回复（无需公网 IP、无需域名、0 第三方 pip 依赖），可启用 `scripts/feishu_bot.py`。
+
+1. **飞书开放平台基础权限与本机凭据准备（第 1 步）**：
+   - 在你的自建应用中开启「机器人」能力；
+   - 「权限管理」开通 `im:message:send_as_bot`，以及接收消息权限（`im:message.p2p_msg:readonly`、`im:message.group_at_msg:readonly` 或 `im:message.group_msg`）；
+   - 在本机 `.env` 填入 `FEISHU_APP_ID` 与 `FEISHU_APP_SECRET`（权限 `chmod 600 .env`）。
+2. **先建立长连接，再在飞书后台保存订阅并完成配对（第 2 步，顺序不可颠倒）**：
+   - 先在本机启动发现模式（保持终端运行，使飞书后台能检测到已建立的长连接，避免保存订阅时报「应用未建立长连接」）：
+     ```bash
+     python3 scripts/feishu_bot.py --discover
+     ```
+   - 保持 `--discover` 运行的同时，回到飞书开放平台「事件与回调 → 事件配置」，订阅方式选择 **「使用长连接接收事件」**，保存后添加事件 **`im.message.receive_v1`**，发布应用版本，并将机器人拉入你的**飞书单人群**（注意：仅保留你本人 + 机器人，勿拉他人入群）。
+   - 给机器人发一条测试消息完成配对（单聊直接发「测试」；若群聊仅开通 `im:message.group_at_msg:readonly`，请在单人群里 **`@机器人 测试`**）；终端会打印你的 `open_id` 与 `chat_id`，随后按 `Ctrl+C` 停止 `--discover`。
+   - 将打印出的 ID 填入 `.env` 的 `FEISHU_ALLOWED_OPEN_IDS`（必填）与 `FEISHU_ALLOWED_CHAT_IDS`（群聊白名单；机器人回复群聊前会自动核对发信人及受众，敏感内容不会泄漏给第三方）。
+3. **体检与运行**：
+   ```bash
+   python3 scripts/feishu_bot.py --check
+   python3 scripts/feishu_bot.py
+   ```
+   - 直接发消息 → 嘴替模式（返回 🟢/🟡/🔴 彩色卡片，RED 自动加锁）
+   - `/digest [文本]` 或 `/摘要 [文本]` → 三视角汇总卡
+   - `/radar <变更内容>` 或 `/变更 <内容>` → ≤150 字变更影响确认卡
+   - `/help` 或 `/帮助` → 指令速查卡
+4. **macOS `launchd` 后台常驻（可选，合盖唤醒自动重连）**：
+   ```bash
+   mkdir -p logs ~/Library/LaunchAgents
+   sed "s|/path/to/ShadowPM|$PWD|g" workflows/macos/com.shadowpm.feishu-bot.plist.example > ~/Library/LaunchAgents/com.shadowpm.feishu-bot.plist
+   launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.shadowpm.feishu-bot.plist
+   # 查看日志：tail -f logs/feishu_bot.err.log
+   # 停止卸载：launchctl bootout "gui/$(id -u)/com.shadowpm.feishu-bot"
+   ```
