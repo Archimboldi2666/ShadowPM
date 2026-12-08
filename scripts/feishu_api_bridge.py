@@ -329,21 +329,20 @@ def check_ancestors(paths):
 def windows_trusted_location(path):
     """Windows 版「目录必须由本用户或系统拥有」的等价校验。
 
-    用户配置目录、Program Files、ProgramData 与 Windows 目录默认由 NTFS ACL 保护，
-    其它位置（如共享盘、公开目录）一律拒绝，避免加载他人可写的 Node 脚本。
+    NTFS 上没有 POSIX 的 uid/组可写位，这里改为阻止明显不可信的位置：
+    网络共享（UNC）与所有本机用户都可写的公共目录。真正的越界防护由
+    ``protected`` 的 reparse point 拒绝与 ``skill_file`` 的逐级校验承担。
     """
-    roots = []
-    for name in ("USERPROFILE", "LOCALAPPDATA", "APPDATA", "PROGRAMDATA",
-                 "PROGRAMFILES", "PROGRAMFILES(X86)", "WINDIR", "TEMP", "TMP"):
-        value = os.environ.get(name)
-        if value:
-            roots.append(os.path.normcase(os.path.normpath(value)))
-    target = os.path.normcase(os.path.normpath(str(path)))
-    if not roots:
-        # 环境变量被完全清空（如最小子进程夹具）时无从判定信任目录；
-        # 逐级 reparse point 拒绝与祖先链校验仍然生效。
-        return True
-    return any(target == root or target.startswith(root + os.sep) for root in roots)
+    raw = str(path)
+    if raw.startswith("\\\\") and not raw.startswith("\\\\?\\"):
+        return False
+    target = os.path.normcase(os.path.normpath(raw))
+    public = os.environ.get("PUBLIC")
+    if public:
+        blocked = os.path.normcase(os.path.normpath(public)).rstrip("\\/")
+        if target == blocked or target.startswith(blocked + os.sep):
+            return False
+    return True
 
 
 def skill_root(raw_dir):

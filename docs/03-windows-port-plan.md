@@ -89,7 +89,7 @@ main                      ← 始终可发布，三平台 CI 全绿
 | 威胁 | POSIX 手段 | Windows 手段 |
 | :--- | :--- | :--- |
 | 符号链接逃逸出仓库 | `O_NOFOLLOW` + `dir_fd` 链 | 逐级 `lstat` 拒绝 `FILE_ATTRIBUTE_REPARSE_POINT` + `GetFinalPathNameByHandleW` 真实路径前缀校验 |
-| 他人可写文件被加载 | `st_uid` + `0o022` + sticky bit | 拒绝 reparse + 信任目录白名单（用户配置目录 / Program Files / ProgramData / Windows / 本机 TEMP） |
+| 他人可写文件被加载 | `st_uid` + `0o022` + sticky bit | 拒绝 reparse + 拒绝 UNC 网络共享与 `%PUBLIC%` 公共可写目录；本地 NTFS 目录由 ACL 承担 |
 | `.env` / 令牌文件被替换 | `O_NOFOLLOW` 普通文件校验 | 同上 + `st_file_attributes` 校验 |
 | 写文件被打断留下半个文件 | 临时文件 + `fsync` + `os.replace` | 同上 + `PermissionError` 重试 |
 | 子进程泄漏 | 进程组 + `killpg` | 新进程组 + `taskkill /F /T` |
