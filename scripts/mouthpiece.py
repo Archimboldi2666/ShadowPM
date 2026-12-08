@@ -14,11 +14,22 @@ import re
 import shlex
 import shutil
 import ssl
+import stat
 import subprocess
 import sys
 from time import perf_counter
 from urllib import error, parse, request
 import zlib
+import unicodedata
+
+if __package__:
+    from . import local_files
+else:
+    try:
+        import local_files
+    except ModuleNotFoundError:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import local_files
 
 ROOT = Path(__file__).resolve().parents[1]
 RED_LOCK_PREFIX = "【红灯高危-请人工审阅后再删掉本行】\n"
@@ -39,6 +50,9 @@ INTERNAL_JARGON_TERMS = (
     "过拟合", "泛化差", "虚焊", "贴片不良", "返工重打", "扯皮", "甩锅", "卡死",
     "显存打爆", "互踢皮球", "写烂", "断货", "掉链子", "漏测",
 )
+INTERNAL_ATTRIBUTION = re.compile(
+    r"(?:硬件|嵌入式|驱动|算法|固件|软件)[^。；\n]{0,16}(?:[0-9０-９]{1,3}\s*[%％]|侧(?:的问题|导致)|(?:导致|引发)(?:故障|死机|异常))"
+)
 SEVERE = re.compile(
     r"违约函|解约|律师函|索赔|拒付|追责|修改合同|变更验收标准|换[^。\n]*芯片[^。\n]*总价不变"
     r"|BOM[^。\n]*成本|(?:正式|合同)交付日期(?:改为|调整|变更)|产线停|停线|起火"
@@ -49,10 +63,11 @@ COMMITMENT = re.compile(
     r"今[天日早晚夜]|明[天日早晚]|后天|(?:周|星期)[一二三四五六日天末]"
     r"|(?:\d+|[零〇一二两三四五六七八九十]+)\s*[点时]|\d{1,2}[:：]\d{2}"
     r"|(?:\d+|[半一二两三四五六七八九十]+)\s*(?:小时|分钟|天|周)"
-    r"|\d{1,2}\s*月\s*\d{1,2}(?:\s*[日号])?|\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}"
+    r"|(?:[零〇一二三四五六七八九十]+|\d{1,2})\s*月\s*(?:[零〇一二三四五六七八九十]+|\d{1,2})(?:\s*[日号])?"
+    r"|\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}"
     r"|(?<![\d/])\d{1,2}[-/]\d{1,2}(?!\d)|T\s*\+\s*\d+"
     r"|保证|承诺|担保|确保|肯定|一定(?:交付|交货|搞定|修好|完成)|必定|包在我身上"
-    r"|绝对不|免费(?:加|做|送|换)|全权承担|兜底", re.I,
+    r"|绝对不|免费(?:加|做|送|换)|全权承担|全额赔付|赔付|兜底", re.I,
 )
 REFERENCE = "\n---\n[已拦截模型原稿，仅供人工参考]\n"
 STALL = {
@@ -60,10 +75,31 @@ STALL = {
     "研发": "先把现场记录和当前版本发我，我核对影响范围后拉相关同事一起定下一步",
     "老板": "风险在核实。我先确认影响范围，同时梳理可选处置方案，核完带方案请您拍板",
 }
-TAG = re.compile(r"[\[［【]([^\[［【\]］】]+)[\]］】]")
+TAG = re.compile(r"[\[［【〔〖〚〘｟⦅]([^\[［【〔〖〚〘｟⦅\]］】〕〗〛〙｠⦆]+)[\]］】〕〗〛〙｠⦆]")
 TAG_NAME = re.compile(r"[A-Z][A-Z0-9_]*", re.ASCII)
 TAG_FAMILY = re.compile(r"[A-Z]{2,}_[A-Z0-9_]+", re.ASCII)
-TRANSLATED_TAG = re.compile(r"(客户|项目|手机号?|密钥|底价|内网IP)[A-Z0-9_\u4e00-\u9fff]{1,6}")
+TRANSLATED_TAG = re.compile(
+    r"(?:(?:BOM|物料|硬件|整机))?"
+    r"(客户|项目|手机号?|密钥|底价|内网IP|成本|单价|报价|机密|保密|凭证|令牌|密码)"
+    r"(?:[A-Z0-9_\u4e00-\u9fff]+)?"
+)
+TRANSLATED_SECRET_LABELS = frozenset("密钥 底价 内网IP 成本 单价 报价 机密 保密 凭证 令牌 密码".split())
+BOM_CLAUSE = re.compile(
+    r"(?<![A-Za-z])[BＢ][OＯ][MＭ][ \t]*(?:(?:的|物料|总|成本|清单)[ \t]*)?"
+    r"(?:底价|成本|报价|单价|总价|价格|(?=[:：=]?[ \t]*(?:[¥￥]|RMB|[0-9０-９零〇一二两三四五六七八九十百千万亿壹贰叁肆伍陆柒捌玖拾佰仟])))"
+    r"[^。！？!?；;\r\n]*", re.I,
+)
+BOM_TABLE_CUE = re.compile(
+    r"(?:(?<![A-Za-z])BOM(?![A-Za-z])|物料清单|成本表|报价表).{0,24}(?:成本|单价|底价|报价|总价|价格)"
+    r"|(?:成本|单价|底价|报价|总价|价格).{0,24}(?<![A-Za-z])BOM(?![A-Za-z])", re.I,
+)
+BOM_AMOUNT = re.compile(
+    r"\[[A-Z][A-Z0-9_]*\]"
+    r"|(?:[¥￥]|RMB[ \t]*)?[0-9０-９]+(?:[.,，．][0-9０-９]+)*[ \t]*(?:万元|万|元|块|RMB)?"
+    r"|(?:[¥￥]|RMB[ \t]*)?[零〇一二两三四五六七八九十百千万亿壹贰叁肆伍陆柒捌玖拾佰仟]+(?:点[零〇一二三四五六七八九]+)?[ \t]*(?:万元|万|元|块|RMB)",
+    re.I,
+)
+ENV_MAX_BYTES = 64 * 1024
 JSON_STRING = r'"(?:\\.|[^"\\\x00-\x1f])*"'
 THINK_TAG = re.compile(r"(?P<open><think\b[^>]*>)|</think\s*>", re.I)
 PROXY_KEYS = ("http", "https", "all", "no")
@@ -75,11 +111,63 @@ class ShadowPMError(Exception):
         self.code = code
 
 
+def mask_bom_costs(text: str) -> str:
+    def mask_amount(match):
+        return match[0] if TAG.fullmatch(match[0]) else "[SECRET_BOM_COST]"
+
+    def mask_line(line):
+        return BOM_AMOUNT.sub(mask_amount, line)
+
+    lines = text.splitlines(keepends=True)
+    in_bom_table = False
+    expect_bom_table = False
+    masked = []
+    for line in lines:
+        stripped = line.strip()
+        is_table_row = stripped.startswith("|")
+        is_sep_row = is_table_row and bool(re.fullmatch(r"[\s|:-]+", stripped))
+        if is_table_row and (in_bom_table or expect_bom_table or BOM_TABLE_CUE.search(stripped)):
+            in_bom_table = True
+            expect_bom_table = False
+            line = line if is_sep_row else mask_line(line)
+        else:
+            in_bom_table = False
+            if stripped.startswith("#") and BOM_TABLE_CUE.search(stripped):
+                expect_bom_table = True
+            elif stripped:
+                expect_bom_table = False
+            line = BOM_CLAUSE.sub(lambda match: BOM_AMOUNT.sub(mask_amount, match[0]), line)
+        masked.append(line)
+    return "".join(masked)
+
+
+def read_confined_env(repo_root: Path) -> str:
+    root = repo_root.resolve()
+    dir_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            info = os.stat(".env", dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return ""
+        if not stat.S_ISREG(info.st_mode):
+            raise ShadowPMError(".env 必须是普通文件，禁止符号链接")
+        fd = os.open(".env", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+        with os.fdopen(fd, "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise ShadowPMError(".env 必须是普通文件，禁止符号链接")
+            data = handle.read(ENV_MAX_BYTES + 1)
+    finally:
+        os.close(dir_fd)
+    if len(data) > ENV_MAX_BYTES or b"\x00" in data:
+        raise ShadowPMError(".env 文件过大或包含无效字节")
+    return data.decode("utf-8")
+
+
 def load_env(repo_root: Path, env_override: dict | None = None) -> dict[str, str]:
     cfg = {}
-    path = repo_root / ".env"
-    if path.exists():
-        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    env_text = read_confined_env(repo_root)
+    if env_text:
+        for number, line in enumerate(env_text.splitlines(), 1):
             line = line.strip()
             if not line or line.startswith("#"):
                 continue
@@ -97,16 +185,25 @@ def load_env(repo_root: Path, env_override: dict | None = None) -> dict[str, str
     return cfg
 
 
-def load_kb(kb_dir: Path, max_chars: int = 8000, *, redactor=None) -> tuple[str, list[str]]:
+def load_kb(kb_dir: Path, max_chars: int = 8000, *, redactor=None, repo_root=None) -> tuple[str, list[str]]:
     if max_chars < 0:
         raise ShadowPMError("KB_MAX_CHARS 必须为非负整数")
     text, names = "", []
     tags = []
     note = ""
-    for path in sorted(kb_dir.glob("*.md")):
-        if not path.is_file():
+    root = repo_root or kb_dir.parent
+    try:
+        entries = local_files.file_names(root, kb_dir)
+    except FileNotFoundError:
+        entries = []
+    for name in sorted(entries):
+        path = kb_dir / name
+        if path.suffix != ".md":
             continue
-        body = path.read_text(encoding="utf-8").strip()
+        try:
+            body = local_files.read_text(root, path).strip()
+        except (OSError, ValueError):
+            continue
         if not body:
             continue
         section = ("\n\n" if text else "") + f"## {path.name}\n{body}"
@@ -143,12 +240,13 @@ def load_system_prompt(repo_root: Path) -> str:
 
 
 class Redactor:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, allow_empty=False, repo_root=None):
         self.values, self.dynamic, self.seen, self.counts = {}, [], {}, {}
         self.emitted: set[str] = set()
         aliases = []
         try:
-            rules = json.loads(path.read_text(encoding="utf-8"))
+            rules = json.loads(path.read_text(encoding="utf-8") if repo_root is None
+                               else local_files.read_text(repo_root, path))
             if not all(isinstance(rules[key], list) for key in ("entities", "dynamic_patterns")):
                 raise ValueError
             for entity in rules["entities"]:
@@ -194,7 +292,7 @@ class Redactor:
 
             self.static_irreversible = compile_static([row for row in aliases if self.values[row[1]] is None])
             self.static_reversible = compile_static([row for row in aliases if self.values[row[1]] is not None])
-            if not self.static_irreversible and not self.static_reversible and not self.dynamic:
+            if not (allow_empty or self.static_irreversible or self.static_reversible or self.dynamic):
                 raise ValueError
             self.irreversible_patterns = [re.compile(pattern) for _, tag, pattern in aliases
                                           if self.values[tag] is None]
@@ -296,11 +394,17 @@ class Redactor:
 
 
 def normalize_tag(tag):
-    return "[" + re.sub(r"\s+", "", tag).upper() + "]"
+    normalized = unicodedata.normalize("NFKC", tag).upper()
+    normalized = re.sub(r"[\s\u200b-\u200f\ufeff]+", "", normalized)
+    label = TRANSLATED_TAG.match(normalized)
+    if label:
+        normalized = re.sub(r"[:：_.·/-]+", "", normalized)
+    return "[" + normalized + "]"
 
 
 def residual_tags(text, known=(), dynamic_names=()):
-    tags = (normalize_tag(match[1]) for match in TAG.finditer(text))
+    comparison = unicodedata.normalize("NFKC", text)
+    tags = (normalize_tag(match[1]) for match in TAG.finditer(comparison))
     return list(dict.fromkeys(
         tag for tag in tags
         if tag in known or TAG_FAMILY.fullmatch(tag[1:-1]) or TRANSLATED_TAG.fullmatch(tag[1:-1])
@@ -309,8 +413,12 @@ def residual_tags(text, known=(), dynamic_names=()):
 
 
 def irreversible_tag(tag):
+    match = TAG.fullmatch(unicodedata.normalize("NFKC", tag))
+    if not match:
+        return False
+    tag = normalize_tag(match[1])
     translated = TRANSLATED_TAG.fullmatch(tag[1:-1])
-    return tag.startswith("[SECRET_") or bool(translated and translated[1] in ("密钥", "底价", "内网IP"))
+    return tag.startswith("[SECRET_") or bool(translated and translated[1] in TRANSLATED_SECRET_LABELS)
 
 
 def build_messages(system_prompt: str, kb_text: str, user_input: str) -> list[dict[str, str]]:
@@ -558,6 +666,12 @@ def enforce_guardrails(parsed: dict[str, str], raw_input: str, auto_strip_ai: bo
         warn(parsed, "原文命中红灯规则")
     jargon = [term for term in INTERNAL_JARGON_TERMS
               if role in ("客户", "未知") and (term in draft or term in model_draft)]
+    attribution = role in ("客户", "未知") and any(
+        INTERNAL_ATTRIBUTION.search(text) for text in (draft, model_draft)
+    )
+    if attribution:
+        risk = "YELLOW" if risk == "GREEN" else risk
+        warn(parsed, "对外草稿含内部故障归因，请先核实")
     if jargon:
         if risk != "RED":
             risk = "RED" if {"虚焊", "过拟合"}.intersection(jargon) else "YELLOW"
@@ -585,7 +699,7 @@ def enforce_guardrails(parsed: dict[str, str], raw_input: str, auto_strip_ai: bo
     intercepted = risk == "RED" and bool(COMMITMENT.search(original))
     if intercepted:
         warn(parsed, "已拦截草稿中的交期或兜底承诺")
-    if risk == "RED" or jargon:
+    if risk == "RED" or jargon or attribution:
         draft = STALL.get(role, STALL["客户"])
         if original != draft or not separator:
             reference = original + "\n" + reference if reference else original
@@ -608,7 +722,7 @@ def prepare(repo_root, cfg):
         limit = int(cfg.get("KB_MAX_CHARS", "8000"))
     except ValueError:
         raise ShadowPMError("KB_MAX_CHARS 必须为非负整数") from None
-    kb, files = load_kb(repo_root / "kb/private", limit, redactor=redactor)
+    kb, files = load_kb(repo_root / "kb/private", limit, redactor=redactor, repo_root=repo_root)
     return redactor.redact(prompt) if redactor else prompt, kb, redactor, files
 
 
@@ -617,9 +731,11 @@ def process(raw_input, cfg, repo_root=ROOT, opener=None):
     if not raw_input.strip():
         raise ShadowPMError("输入为空，请先复制消息", 2)
     prompt, kb, redactor, _ = prepare(repo_root, cfg)
-    outbound = redactor.redact(raw_input) if redactor else raw_input
+    masked_input = mask_bom_costs(raw_input)
+    outbound = redactor.redact(masked_input) if redactor else masked_input
+    kb_outbound = mask_bom_costs(kb)
     prepared = perf_counter()
-    raw, http_metrics = call_llm(build_messages(prompt, kb, outbound), cfg, opener=opener)
+    raw, http_metrics = call_llm(build_messages(prompt, kb_outbound, outbound), cfg, opener=opener)
     received = perf_counter()
     parsed = parse_json(raw)
     model_draft = parsed["reply_draft"].partition(REFERENCE)[0]
