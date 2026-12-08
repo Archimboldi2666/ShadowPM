@@ -126,3 +126,4 @@ shadow-pm/
 - [ ] **保持契约一致**：若调整 `prompts/system_prompt.md` 中的 JSON 输出字段（`sender_role`, `risk_level`, `tldr_facts`, `trap_alert`, `reply_draft`），必须同步更新所有调用方解析逻辑。
 - [ ] **保留红灯物理锁**：任何重构不得削弱 `risk_level == "RED"` 时的防误发前缀与告警逻辑。
 - [ ] **先验证后交付**：每次修改脚本后，使用脱敏的模拟测试样例（至少覆盖 1 条客户范围蔓延、1 条研发甩锅、1 条老板 P0 追问）验证 JSON 解析与风控分级是否准确，再汇报完成。
+- [ ] **遵守模型分工与自动流**：委派子任务、审阅与发版流程严格遵循 [`docs/model-routing.md`](./docs/model-routing.md)（编码用 `codex/gpt-6.2-sol`，高危红线单路审阅用 `codex/gpt-6.2-astra`）。

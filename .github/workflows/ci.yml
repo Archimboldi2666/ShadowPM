@@ -1,0 +1,20 @@
+name: ShadowPM CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Run zero-dependency unittest & compliance suite
+        run: python3 -m unittest discover -s tests -p "test_*.py" -v
+      - name: Run offline V1.0 benchmark harness
+        run: python3 tests/eval_v1.py --mode offline

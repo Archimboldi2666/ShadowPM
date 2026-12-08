@@ -1,0 +1,54 @@
+{
+  "version": "1.0",
+  "fail_closed": true,
+  "entities": [
+    {
+      "placeholder": "[CLIENT_A]",
+      "canonical_restore": "华岳工业",
+      "aliases": [
+        "华岳工业智能装备有限公司",
+        "华岳工业",
+        "华岳"
+      ],
+      "reversible": true,
+      "case_sensitive": false
+    },
+    {
+      "placeholder": "[PROJ_X]",
+      "canonical_restore": "苍穹-M1",
+      "aliases": [
+        "苍穹-M1巡检机器人",
+        "苍穹-M1",
+        "Project-Sky-M1"
+      ],
+      "reversible": true,
+      "case_sensitive": false
+    },
+    {
+      "placeholder": "[SECRET_BOM_COST]",
+      "canonical_restore": null,
+      "aliases": [
+        "BOM底价3850"
+      ],
+      "reversible": false,
+      "case_sensitive": false
+    }
+  ],
+  "dynamic_patterns": [
+    {
+      "name": "API_KEY",
+      "regex": "(?:sk-[A-Za-z0-9_-]{16,}|Bearer\\s+[A-Za-z0-9._-]{20,})",
+      "reversible": false
+    },
+    {
+      "name": "PRIVATE_IP",
+      "regex": "(?<![0-9])(?<!\\d\\.)(?:10\\.(?:\\d{1,3}\\.){2}\\d{1,3}|192\\.168\\.\\d{1,3}\\.\\d{1,3}|172\\.(?:1[6-9]|2\\d|3[01])\\.\\d{1,3}\\.\\d{1,3})(?!(?:\\.\\d|\\d))",
+      "reversible": false
+    },
+    {
+      "name": "PHONE",
+      "regex": "(?<!\\d)1[3-9]\\d{9}(?!\\d)",
+      "reversible": true
+    }
+  ]
+}
